@@ -1,0 +1,238 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+package ape
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"sort"
+	"time"
+)
+
+const (
+	zipLocalFileHeaderSig = 0x04034b50
+	// zipPayloadAlign aligns every Unix payload's raw data start to a 4 KiB
+	// page/block boundary so `dd bs=4096 skip=...` and mmap() have zero misalignment.
+	zipPayloadAlign = 4096
+)
+
+// makeAlignExtra builds a standard PKZIP Extra field (ID 0xFBAD) whose length
+// pads (base + 30 + nameLen + len(extra)) to an exact multiple of align.
+func makeAlignExtra(base int64, nameLen int, align int64) []byte {
+	rem := (base + 30 + int64(nameLen)) % align
+	if rem == 0 {
+		return nil
+	}
+	need := align - rem
+	if need < 4 {
+		need += align
+	}
+	extra := make([]byte, need)
+	binary.LittleEndian.PutUint16(extra[0:2], 0xFBAD)
+	binary.LittleEndian.PutUint16(extra[2:4], uint16(need-4))
+	return extra
+}
+
+// buildZipOverlay writes a standard PKZIP archive positioned at baseOffset.
+// Each Unix payload is written using zip.Store via CreateRaw (known CRC32 and
+// sizes, no trailing data descriptors) so its bytes occupy a single contiguous
+// range directly streamable by the POSIX APE bootstrapper, and its exact
+// absolute file offset is recorded back into prepared[i].fileOffset and manifest.
+func buildZipOverlay(baseOffset int64, prepared []preparedUnixPayload, loaders []preparedLoader, manifest *Manifest, extra []Asset) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	zw.SetOffset(baseOffset)
+
+	fixedTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// Write optional embedded native fast-loaders first (contiguous zip.Store).
+	loaderOffsets := make(map[string]int64, len(loaders))
+	for i := range loaders {
+		ldr := &loaders[i]
+		if err := zw.Flush(); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("flush before loader %q: %w", ldr.zipPath, err)
+		}
+		localHeaderStart := buf.Len()
+		extraField := makeAlignExtra(baseOffset+int64(localHeaderStart), len(ldr.zipPath), zipPayloadAlign)
+		fh := &zip.FileHeader{
+			Name:               ldr.zipPath,
+			Method:             zip.Store,
+			Modified:           fixedTime,
+			Extra:              extraField,
+			CRC32:              crc32.ChecksumIEEE(ldr.data),
+			CompressedSize64:   uint64(len(ldr.data)),
+			UncompressedSize64: uint64(len(ldr.data)),
+		}
+		fh.SetMode(0o755)
+		w, err := zw.CreateRaw(fh)
+		if err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("create loader entry %q: %w", ldr.zipPath, err)
+		}
+		if _, err := w.Write(ldr.data); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("write loader entry %q: %w", ldr.zipPath, err)
+		}
+		if err := zw.Flush(); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("flush loader entry %q: %w", ldr.zipPath, err)
+		}
+		raw := buf.Bytes()
+		if localHeaderStart+30 > len(raw) || binary.LittleEndian.Uint32(raw[localHeaderStart:localHeaderStart+4]) != zipLocalFileHeaderSig {
+			_ = zw.Close()
+			return nil, fmt.Errorf("invalid local file header for loader %q", ldr.zipPath)
+		}
+		nameLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+26 : localHeaderStart+28]))
+		extraLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+28 : localHeaderStart+30]))
+		dataStart := localHeaderStart + 30 + nameLen + extraLen
+		ldr.fileOffset = baseOffset + int64(dataStart)
+		loaderOffsets[ldr.zipPath] = ldr.fileOffset
+	}
+	for i := range prepared {
+		if prepared[i].loaderZipPath != "" {
+			prepared[i].loaderOffset = loaderOffsets[prepared[i].loaderZipPath]
+		}
+	}
+
+	for i := range prepared {
+		p := &prepared[i]
+		if err := zw.Flush(); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("flush before zip entry %q: %w", p.zipPath, err)
+		}
+		localHeaderStart := buf.Len()
+		extraField := makeAlignExtra(baseOffset+int64(localHeaderStart), len(p.zipPath), zipPayloadAlign)
+		fh := &zip.FileHeader{
+			Name:               p.zipPath,
+			Method:             zip.Store,
+			Modified:           fixedTime,
+			Extra:              extraField,
+			CRC32:              crc32.ChecksumIEEE(p.storedData),
+			CompressedSize64:   uint64(len(p.storedData)),
+			UncompressedSize64: uint64(len(p.storedData)),
+		}
+		fh.SetMode(0o755)
+		w, err := zw.CreateRaw(fh)
+		if err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("create zip entry %q: %w", p.zipPath, err)
+		}
+		if _, err := w.Write(p.storedData); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("write zip entry %q: %w", p.zipPath, err)
+		}
+		if err := zw.Flush(); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("flush zip entry %q: %w", p.zipPath, err)
+		}
+
+		// Parse the exact local file header we just emitted to get the precise data start offset.
+		raw := buf.Bytes()
+		if localHeaderStart+30 > len(raw) {
+			_ = zw.Close()
+			return nil, fmt.Errorf("truncated local file header for %q", p.zipPath)
+		}
+		if sig := binary.LittleEndian.Uint32(raw[localHeaderStart : localHeaderStart+4]); sig != zipLocalFileHeaderSig {
+			_ = zw.Close()
+			return nil, fmt.Errorf("unexpected local file header signature %#x for %q", sig, p.zipPath)
+		}
+		nameLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+26 : localHeaderStart+28]))
+		extraLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+28 : localHeaderStart+30]))
+		dataStart := localHeaderStart + 30 + nameLen + extraLen
+		if dataStart+len(p.storedData) > len(raw) || !bytes.Equal(raw[dataStart:dataStart+len(p.storedData)], p.storedData) {
+			_ = zw.Close()
+			return nil, fmt.Errorf("zip data offset verification failed for %q", p.zipPath)
+		}
+
+		p.fileOffset = baseOffset + int64(dataStart)
+	}
+
+	// Resolve Zstd base dictionary offsets for payloads delta-compressed against a sibling payload,
+	// then record all Unix manifest entries with finalized offsets.
+	for i := range prepared {
+		p := &prepared[i]
+		if p.dictBaseIdx >= 0 && p.dictBaseIdx < len(prepared) {
+			base := &prepared[p.dictBaseIdx]
+			p.dictOffset = base.fileOffset
+			p.dictSize = int64(len(base.storedData))
+			p.dictRawSize = base.uncompressedSize
+			p.dictCompressed = true
+		}
+		manifest.Entries = append(manifest.Entries, ManifestEntry{
+			OS:                   p.os,
+			Arch:                 p.arch,
+			Role:                 "unix",
+			ZipPath:              p.zipPath,
+			Offset:               p.fileOffset,
+			CompressedSize:       int64(len(p.storedData)),
+			UncompressedSize:     p.uncompressedSize,
+			Compression:          p.compression,
+			DictOffset:           p.dictOffset,
+			DictSize:             p.dictSize,
+			DictUncompressedSize: p.dictRawSize,
+			DictCompressed:       p.dictCompressed,
+			SHA256:               p.rawSHA256,
+		})
+	}
+
+	// Write optional extra assets (sorted for determinism).
+	if len(extra) > 0 {
+		sorted := append([]Asset(nil), extra...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+		for _, asset := range sorted {
+			fh := &zip.FileHeader{
+				Name:     asset.Path,
+				Method:   zip.Deflate,
+				Modified: fixedTime,
+			}
+			fh.SetMode(0o644)
+			w, err := zw.CreateHeader(fh)
+			if err != nil {
+				_ = zw.Close()
+				return nil, fmt.Errorf("create extra asset %q: %w", asset.Path, err)
+			}
+			if _, err := w.Write(asset.Data); err != nil {
+				_ = zw.Close()
+				return nil, fmt.Errorf("write extra asset %q: %w", asset.Path, err)
+			}
+		}
+	}
+
+	// Write manifest JSON last so it contains all finalized offsets.
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		_ = zw.Close()
+		return nil, fmt.Errorf("marshal manifest: %w", err)
+	}
+	manifestBytes = append(manifestBytes, '\n')
+	mfh := &zip.FileHeader{
+		Name:     ManifestZipPath,
+		Method:   zip.Deflate,
+		Modified: fixedTime,
+	}
+	mfh.SetMode(0o644)
+	mw, err := zw.CreateHeader(mfh)
+	if err != nil {
+		_ = zw.Close()
+		return nil, fmt.Errorf("create manifest entry: %w", err)
+	}
+	if _, err := mw.Write(manifestBytes); err != nil {
+		_ = zw.Close()
+		return nil, fmt.Errorf("write manifest entry: %w", err)
+	}
+
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("close zip archive: %w", err)
+	}
+	return buf.Bytes(), nil
+}
