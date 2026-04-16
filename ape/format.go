@@ -1,0 +1,904 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+// Package ape packs multi-platform native executables into a single
+// Actually Portable Executable (APE) polyglot file.
+//
+// An gape APE file is simultaneously:
+//   - A valid native Windows PE32+ executable (when a windows/amd64 payload is included),
+//     executed directly by the Windows kernel with zero extraction or wrapper overhead.
+//   - A valid 16-bit x86 BIOS Master Boot Record (sector 0, 0x55AA) when --bios is enabled.
+//   - A valid POSIX /bin/sh polyglot script on Unix (Linux, macOS, FreeBSD, OpenBSD, NetBSD)
+//     that bootstraps a tiny shared native in-memory loader once per host and executes the
+//     matching payload directly from RAM (zero payload disk writes on macOS, Linux, FreeBSD).
+//   - A valid PKZIP archive containing all Unix payloads, embedded assets, and a JSON manifest,
+//     inspectable with standard zip tools, Go's archive/zip, and gape's zipfs package.
+package ape
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const (
+	// FormatVersion identifies the gape APE container format.
+	FormatVersion = "gape-ape-v1"
+	// ManifestZipPath is the ZIP entry path of the embedded JSON manifest.
+	ManifestZipPath = ".gape/manifest.json"
+)
+
+// Compression controls how Unix payloads are stored in the APE container.
+type Compression string
+
+const (
+	// CompressionZstd stores Zstd + cross-OS same-arch delta payloads decoded
+	// directly into RAM by gape's native fast-loaders (default; smallest size + instant cold start).
+	CompressionZstd Compression = "zstd"
+	// CompressionGzip stores portable gzip-compressed payloads (classic POSIX fallback).
+	CompressionGzip Compression = "gzip"
+	// CompressionNone stores uncompressed payloads (zero decompression overhead, zero-copy mmap on Linux/FreeBSD).
+	CompressionNone Compression = "none"
+)
+
+// ParseCompression validates a compression mode string.
+func ParseCompression(s string) (Compression, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto", "zstd", "zst":
+		return CompressionZstd, nil
+	case "gzip", "gz":
+		return CompressionGzip, nil
+	case "none", "store", "off":
+		return CompressionNone, nil
+	default:
+		return "", fmt.Errorf("unsupported compression %q (want: zstd, gzip, or none)", s)
+	}
+}
+
+// Target identifies a GOOS/GOARCH pair.
+type Target struct {
+	OS   string `json:"os"`
+	Arch string `json:"arch"`
+}
+
+func (t Target) String() string {
+	return t.OS + "/" + t.Arch
+}
+
+// ParseTarget parses an "os/arch" target string.
+func ParseTarget(s string) (Target, error) {
+	s = strings.TrimSpace(s)
+	osName, archName, ok := strings.Cut(s, "/")
+	if !ok || osName == "" || archName == "" || strings.Contains(archName, "/") {
+		return Target{}, fmt.Errorf("invalid target %q: expected os/arch", s)
+	}
+	return Target{OS: strings.ToLower(osName), Arch: strings.ToLower(archName)}, nil
+}
+
+// Payload is a compiled native executable for one OS/Arch target.
+type Payload struct {
+	OS   string
+	Arch string
+	Data []byte
+}
+
+// Asset is an optional extra file bundled inside the APE's PKZIP archive.
+type Asset struct {
+	Path string
+	Data []byte
+}
+
+// Options configures APE packing.
+type Options struct {
+	// Compression selects zstd (default), gzip, or none for Unix payloads.
+	Compression Compression
+	// NoControlFlags disables the --assimilate and --gape-info bootstrapper flags
+	// so every argument is always forwarded verbatim to the Go binary.
+	NoControlFlags bool
+	// NoLoader disables embedding the tiny native fast-loader (falling back to pure POSIX shell extraction).
+	NoLoader bool
+	// BIOS embeds a bootable 16-bit x86 Master Boot Record (sector 0, 0x55AA)
+	// in the polyglot header alongside Windows PE and POSIX shell headers.
+	BIOS bool
+	// BIOSCode optionally supplies custom 16-bit x86 real-mode boot code (up to
+	// 434 bytes loaded at 0x0000:0x7C4C, or a 512-byte MBR image). Implies BIOS=true.
+	BIOSCode []byte
+	// BIOSMessage overrides the message printed by the built-in BIOS boot stub.
+	BIOSMessage string
+	// ExtraAssets embeds additional files into the PKZIP overlay.
+	ExtraAssets []Asset
+	// Metadata attaches optional key-value metadata to the manifest.
+	Metadata map[string]string
+}
+
+// ManifestEntry describes one embedded executable inside an APE file.
+type ManifestEntry struct {
+	OS                   string      `json:"os"`
+	Arch                 string      `json:"arch"`
+	Role                 string      `json:"role"` // "pe", "unix", or "bios"
+	ZipPath              string      `json:"zip_path,omitempty"`
+	Offset               int64       `json:"offset"`
+	CompressedSize       int64       `json:"compressed_size"`
+	UncompressedSize     int64       `json:"uncompressed_size"`
+	Compression          Compression `json:"compression"`
+	DictOffset           int64       `json:"dict_offset,omitempty"`
+	DictSize             int64       `json:"dict_size,omitempty"`
+	DictUncompressedSize int64       `json:"dict_uncompressed_size,omitempty"`
+	DictCompressed       bool        `json:"dict_compressed,omitempty"`
+	SHA256               string      `json:"sha256"`
+}
+
+// Manifest is stored in .gape/manifest.json inside every gape APE executable.
+type Manifest struct {
+	Format       string            `json:"format"`
+	HasWindowsPE bool              `json:"has_windows_pe"`
+	HasBIOS      bool              `json:"has_bios,omitempty"`
+	PEOffset     uint32            `json:"pe_offset,omitempty"`
+	PESize       int64             `json:"pe_size,omitempty"`
+	Compression  Compression       `json:"compression"`
+	ControlFlags bool              `json:"control_flags"`
+	Entries      []ManifestEntry   `json:"entries"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+}
+
+const (
+	dictBaseNone      = -1
+	dictBaseWindowsPE = -2
+)
+
+type preparedUnixPayload struct {
+	os               string
+	arch             string
+	zipPath          string
+	rawData          []byte
+	rawSHA256        string
+	uncompressedSize int64
+	storedData       []byte
+	compression      Compression
+	fileOffset       int64
+	hasLoader        bool
+	loaderZipPath    string
+	loaderOffset     int64
+	loaderSize       int64
+	dictBaseIdx      int   // dictBaseNone, dictBaseWindowsPE, or index in prepared
+	dictOffset       int64
+	dictSize         int64
+	dictRawSize      int64
+	dictCompressed   bool
+}
+
+type preparedLoader struct {
+	zipPath    string
+	data       []byte // gzip-compressed native loader binary
+	fileOffset int64
+}
+
+// Pack assembles one or more platform executables into a single APE binary.
+func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
+	enableBIOS := opts.BIOS || len(opts.BIOSCode) > 0
+	biosCode := opts.BIOSCode
+	if len(payloads) == 0 && !enableBIOS {
+		return nil, nil, errors.New("ape: at least one payload (or BIOS boot sector) is required")
+	}
+	comp, err := ParseCompression(string(opts.Compression))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := validateExtraAssets(opts.ExtraAssets); err != nil {
+		return nil, nil, err
+	}
+
+	seen := make(map[Target]bool, len(payloads))
+	var winPayload *Payload
+	var unixPayloads []Payload
+	for i := range payloads {
+		p := payloads[i]
+		t := Target{OS: strings.ToLower(strings.TrimSpace(p.OS)), Arch: strings.ToLower(strings.TrimSpace(p.Arch))}
+		if t.OS == "bios" {
+			if t.Arch == "" {
+				t.Arch = "x86"
+			}
+			if seen[t] {
+				return nil, nil, fmt.Errorf("ape: duplicate payload for %s", t)
+			}
+			seen[t] = true
+			enableBIOS = true
+			if len(p.Data) > 0 {
+				biosCode = p.Data
+			}
+			continue
+		}
+		if t.OS == "" || t.Arch == "" {
+			return nil, nil, fmt.Errorf("ape: payload %d has empty os or arch", i)
+		}
+		if len(p.Data) == 0 {
+			return nil, nil, fmt.Errorf("ape: payload %s is empty", t)
+		}
+		if seen[t] {
+			return nil, nil, fmt.Errorf("ape: duplicate payload for %s", t)
+		}
+		seen[t] = true
+		p.OS, p.Arch = t.OS, t.Arch
+
+		if t.OS == "windows" {
+			// Primary Windows PE image embedded directly at offset 0.
+			// Prefer windows/amd64 as the native PE image (runs on both x64 and ARM64 Windows).
+			if winPayload == nil || (t.Arch == "amd64" && winPayload.Arch != "amd64") {
+				if winPayload != nil {
+					unixPayloads = append(unixPayloads, *winPayload)
+				}
+				cp := p
+				winPayload = &cp
+			} else {
+				unixPayloads = append(unixPayloads, p)
+			}
+		} else {
+			unixPayloads = append(unixPayloads, p)
+		}
+	}
+
+	sort.Slice(unixPayloads, func(i, j int) bool {
+		if unixPayloads[i].OS != unixPayloads[j].OS {
+			return unixPayloads[i].OS < unixPayloads[j].OS
+		}
+		return unixPayloads[i].Arch < unixPayloads[j].Arch
+	})
+
+	// Stage 1: compute digests, select per-target compression mode and native loaders.
+	// Note: stub length depends ONLY on target list, per-target compression mode, and loader presence
+	// (all offsets/sizes in the stub are fixed-width), so Pass 1 can run BEFORE compression and
+	// produce the immutable Windows PE section slice used as the zero-cost amd64 Zstd dictionary!
+	prepared := make([]preparedUnixPayload, len(unixPayloads))
+	digestHasher := sha256.New()
+	if winPayload != nil {
+		sum := sha256.Sum256(winPayload.Data)
+		digestHasher.Write(sum[:])
+	}
+
+	var loaders []preparedLoader
+	loaderIndex := map[string]int{}
+
+	for i, p := range unixPayloads {
+		rawSum := sha256.Sum256(p.Data)
+		rawHex := hex.EncodeToString(rawSum[:])
+		digestHasher.Write(rawSum[:])
+
+		spec, hasLdr := loaderForTarget(p.OS, p.Arch)
+		useLdr := hasLdr && !opts.NoLoader && (comp == CompressionZstd || comp == CompressionNone)
+
+		targetComp := comp
+		if targetComp == CompressionZstd && !useLdr {
+			// Targets without a native Zstd loader (e.g. OpenBSD/NetBSD/riscv64/386 or --no-loader)
+			// automatically use portable gzip so they run out-of-the-box via POSIX /bin/sh.
+			targetComp = CompressionGzip
+		}
+
+		zipPath := fmt.Sprintf(".gape/%s-%s", p.OS, p.Arch)
+		switch targetComp {
+		case CompressionGzip:
+			zipPath += ".gz"
+		case CompressionZstd:
+			zipPath += ".zst"
+		}
+
+		prepared[i] = preparedUnixPayload{
+			os:               p.OS,
+			arch:             p.Arch,
+			zipPath:          zipPath,
+			rawData:          p.Data,
+			rawSHA256:        rawHex,
+			uncompressedSize: int64(len(p.Data)),
+			compression:      targetComp,
+			hasLoader:        useLdr,
+			dictBaseIdx:      dictBaseNone,
+		}
+		if useLdr {
+			if _, exists := loaderIndex[spec.zipPath]; !exists {
+				loaderIndex[spec.zipPath] = len(loaders)
+				loaders = append(loaders, preparedLoader{
+					zipPath: spec.zipPath,
+					data:    spec.dataGZ,
+				})
+			}
+			prepared[i].loaderZipPath = spec.zipPath
+			prepared[i].loaderSize = int64(len(spec.dataGZ))
+		}
+	}
+
+	nonce := hex.EncodeToString(digestHasher.Sum(nil))[:8]
+	controlFlags := !opts.NoControlFlags
+
+	winArch := ""
+	if winPayload != nil {
+		winArch = winPayload.Arch
+	}
+
+	// Pass 1: render stub with placeholder offsets to lock down exact byte length.
+	stubSpec := stubConfig{
+		heredocTag:   "gape_" + nonce,
+		hasWindowsPE: winPayload != nil,
+		windowsArch:  winArch,
+		enableBIOS:   enableBIOS,
+		biosCode:     biosCode,
+		biosMessage:  opts.BIOSMessage,
+		compression:  comp,
+		controlFlags: controlFlags,
+		entries:      makeStubEntries(prepared),
+	}
+	stubPass1, err := renderStub(stubSpec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ape: render header stub: %w", err)
+	}
+
+	var prefix []byte
+	var peOffset uint32
+	var peRawBase uint32
+	var peSize int64
+	if winPayload != nil {
+		relocated, off, rawBase, err := relocatePE(winPayload.Data, stubPass1)
+		if err != nil {
+			return nil, nil, fmt.Errorf("ape: relocate windows/%s PE: %w", winPayload.Arch, err)
+		}
+		prefix = relocated
+		peOffset = off
+		peRawBase = rawBase
+		peSize = int64(len(relocated))
+	} else {
+		prefix = make([]byte, len(stubPass1))
+		copy(prefix, stubPass1)
+	}
+
+	// Stage 2: compress Unix payloads (with cross-OS same-arch Zstd dictionary deduplication!).
+	if err := compressPreparedPayloads(prepared, prefix, winArch, peRawBase, peSize); err != nil {
+		return nil, nil, err
+	}
+
+	// Stage 3: build manifest & PKZIP overlay starting at len(prefix).
+	manifest := &Manifest{
+		Format:       FormatVersion,
+		HasWindowsPE: winPayload != nil,
+		HasBIOS:      enableBIOS,
+		PEOffset:     peOffset,
+		PESize:       peSize,
+		Compression:  comp,
+		ControlFlags: controlFlags,
+		Metadata:     cloneStringMap(opts.Metadata),
+	}
+
+	if enableBIOS {
+		mbrSum := sha256.Sum256(prefix[:biosSectorSize])
+		manifest.Entries = append(manifest.Entries, ManifestEntry{
+			OS:               "bios",
+			Arch:             "x86",
+			Role:             "bios",
+			Offset:           0,
+			CompressedSize:   biosSectorSize,
+			UncompressedSize: biosSectorSize,
+			Compression:      CompressionNone,
+			SHA256:           hex.EncodeToString(mbrSum[:]),
+		})
+	}
+
+	if winPayload != nil {
+		winSum := sha256.Sum256(winPayload.Data)
+		manifest.Entries = append(manifest.Entries, ManifestEntry{
+			OS:               winPayload.OS,
+			Arch:             winPayload.Arch,
+			Role:             "pe",
+			Offset:           0,
+			CompressedSize:   peSize,
+			UncompressedSize: int64(len(winPayload.Data)),
+			Compression:      CompressionNone,
+			SHA256:           hex.EncodeToString(winSum[:]),
+		})
+	}
+
+	zipBytes, err := buildZipOverlay(int64(len(prefix)), prepared, loaders, manifest, opts.ExtraAssets)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ape: build zip overlay: %w", err)
+	}
+
+	// Pass 2: re-render stub with exact finalized file offsets (and #z: metadata table).
+	stubSpec.entries = makeStubEntries(prepared)
+	stubPass2, err := renderStub(stubSpec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ape: finalize header stub: %w", err)
+	}
+	if len(stubPass2) != len(stubPass1) {
+		return nil, nil, fmt.Errorf("ape: internal error: stub length changed between passes (%d -> %d)", len(stubPass1), len(stubPass2))
+	}
+
+	// Patch finalized stub into prefix (preserving e_lfanew at 0x3C..0x3F if PE).
+	// Note: prefix[peRawBase:peSize] is untouched, preserving bit-for-bit equality with the Zstd raw PE dictionary.
+	if winPayload != nil {
+		savedLfanew := [4]byte{prefix[0x3C], prefix[0x3D], prefix[0x3E], prefix[0x3F]}
+		copy(prefix[:len(stubPass2)], stubPass2)
+		copy(prefix[0x3C:0x40], savedLfanew[:])
+		updatePEChecksum(prefix, peOffset)
+	} else {
+		copy(prefix[:len(stubPass2)], stubPass2)
+	}
+
+	out := make([]byte, len(prefix)+len(zipBytes))
+	copy(out, prefix)
+	copy(out[len(prefix):], zipBytes)
+
+	if winPayload != nil {
+		if err := validatePE(out[:peSize]); err != nil {
+			return nil, nil, fmt.Errorf("ape: relocated PE validation failed: %w", err)
+		}
+	}
+	return out, manifest, nil
+}
+
+const maxZstdDictBytes = 32 << 20 // 32 MiB cap keeps runtime RAM and windowLog bounded
+
+func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, winArch string, peRawBase uint32, peSize int64) error {
+	var peDict []byte
+	if winArch != "" && int64(peRawBase) < peSize && peSize <= int64(len(prefix)) {
+		peDict = prefix[peRawBase:peSize]
+		if len(peDict) > maxZstdDictBytes {
+			peDict = peDict[:maxZstdDictBytes]
+		}
+	}
+
+	// Pick one Zstd base target per arch when no raw PE dictionary covers that arch.
+	// Preference: darwin -> linux -> freebsd -> first available.
+	archBaseIdx := map[string]int{}
+	for i := range prepared {
+		if prepared[i].compression != CompressionZstd {
+			continue
+		}
+		arch := prepared[i].arch
+		if arch == winArch && len(peDict) > 0 {
+			continue // Windows PE is already the zero-cost raw base for this arch
+		}
+		cur, exists := archBaseIdx[arch]
+		if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
+			archBaseIdx[arch] = i
+		}
+	}
+
+	// Compress all Unix targets in parallel (bounded by NumCPU) for fast multi-target packing
+	// while preserving 100% deterministic output.
+	workers := runtime.NumCPU()
+	if workers > len(prepared) {
+		workers = len(prepared)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
+	errs := make([]error, len(prepared))
+	var wg sync.WaitGroup
+
+	for i := range prepared {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			p := &prepared[idx]
+			switch p.compression {
+			case CompressionNone:
+				p.storedData = p.rawData
+			case CompressionGzip:
+				gz, err := gzipBytes(p.rawData)
+				if err != nil {
+					errs[idx] = fmt.Errorf("ape: gzip %s/%s: %w", p.os, p.arch, err)
+					return
+				}
+				p.storedData = gz
+			case CompressionZstd:
+				plain, err := zstdBytes(p.rawData, nil)
+				if err != nil {
+					errs[idx] = fmt.Errorf("ape: zstd %s/%s: %w", p.os, p.arch, err)
+					return
+				}
+
+				var dict []byte
+				baseIdx := dictBaseNone
+				if p.arch == winArch && len(peDict) > 0 {
+					dict = peDict
+					baseIdx = dictBaseWindowsPE
+				} else if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
+					rawBase := prepared[bi].rawData
+					if len(rawBase) > 0 && len(rawBase) <= maxZstdDictBytes {
+						dict = rawBase
+						baseIdx = bi
+					}
+				}
+
+				if len(dict) > 0 {
+					delta, err := zstdBytes(p.rawData, dict)
+					if err == nil && len(delta) < len(plain) {
+						p.storedData = delta
+						p.dictBaseIdx = baseIdx
+						if baseIdx == dictBaseWindowsPE {
+							p.dictOffset = int64(peRawBase)
+							p.dictSize = int64(len(dict))
+							p.dictRawSize = int64(len(dict))
+							p.dictCompressed = false
+						} else {
+							p.dictRawSize = int64(len(dict))
+							p.dictCompressed = true
+						}
+						return
+					}
+				}
+				p.storedData = plain
+			default:
+				errs[idx] = fmt.Errorf("ape: unsupported compression %q", p.compression)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateExtraAssets(assets []Asset) error {
+	seen := make(map[string]bool, len(assets))
+	for i, a := range assets {
+		if a.Path == "" {
+			return fmt.Errorf("ape: extra asset %d has empty path", i)
+		}
+		if strings.HasPrefix(a.Path, "/") || strings.Contains(a.Path, "\\") {
+			return fmt.Errorf("ape: extra asset path %q must be a relative forward-slash path", a.Path)
+		}
+		for _, seg := range strings.Split(a.Path, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("ape: extra asset path %q contains invalid path segment %q", a.Path, seg)
+			}
+		}
+		if a.Path == ".gape" || strings.HasPrefix(a.Path, ".gape/") {
+			return fmt.Errorf("ape: extra asset path %q conflicts with reserved .gape/ prefix", a.Path)
+		}
+		if seen[a.Path] {
+			return fmt.Errorf("ape: duplicate extra asset path %q", a.Path)
+		}
+		seen[a.Path] = true
+	}
+	return nil
+}
+
+func baseOSPriority(osName string) int {
+	switch osName {
+	case "darwin":
+		return 0
+	case "linux":
+		return 1
+	case "freebsd":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func zstdWindowSize(n int) int {
+	// Power of 2 >= n, clamped to [1 MiB, 64 MiB] (well within ZSTD_d_windowLogMax=28).
+	w := 1 << 20
+	for w < n && w < (64<<20) {
+		w <<= 1
+	}
+	return w
+}
+
+func zstdBytes(src []byte, rawDict []byte) ([]byte, error) {
+	need := len(src)
+	if len(rawDict) > need {
+		need = len(rawDict)
+	}
+	opts := []zstd.EOption{
+		zstd.WithEncoderLevel(zstd.SpeedBestCompression),
+		zstd.WithWindowSize(zstdWindowSize(need)),
+		zstd.WithEncoderConcurrency(1),
+	}
+	if len(rawDict) > 0 {
+		opts = append(opts, zstd.WithEncoderDictRaw(0, rawDict))
+	}
+	enc, err := zstd.NewWriter(nil, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(src, make([]byte, 0, len(src)/2)), nil
+}
+
+func decompressZstd(src []byte, rawDict []byte) ([]byte, error) {
+	opts := []zstd.DOption{
+		zstd.WithDecoderMaxWindow(128 << 20),
+		zstd.WithDecoderConcurrency(1),
+	}
+	if len(rawDict) > 0 {
+		opts = append(opts, zstd.WithDecoderDictRaw(0, rawDict))
+	}
+	dec, err := zstd.NewReader(nil, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeAll(src, nil)
+}
+
+func decompressEntry(apeData []byte, entry ManifestEntry) ([]byte, error) {
+	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(apeData)) {
+		return nil, fmt.Errorf("entry %s/%s out of bounds", entry.OS, entry.Arch)
+	}
+	slice := apeData[entry.Offset : entry.Offset+entry.CompressedSize]
+	switch entry.Compression {
+	case CompressionNone, "":
+		out := make([]byte, len(slice))
+		copy(out, slice)
+		return out, nil
+	case CompressionGzip:
+		gr, err := gzip.NewReader(bytes.NewReader(slice))
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		return io.ReadAll(gr)
+	case CompressionZstd:
+		var dict []byte
+		if entry.DictSize > 0 {
+			if entry.DictOffset < 0 || entry.DictOffset+entry.DictSize > int64(len(apeData)) {
+				return nil, fmt.Errorf("entry %s/%s dictionary out of bounds", entry.OS, entry.Arch)
+			}
+			dslice := apeData[entry.DictOffset : entry.DictOffset+entry.DictSize]
+			if entry.DictCompressed {
+				var err error
+				dict, err = decompressZstd(dslice, nil)
+				if err != nil {
+					return nil, fmt.Errorf("decompress base dictionary for %s/%s: %w", entry.OS, entry.Arch, err)
+				}
+			} else {
+				dict = dslice
+			}
+		}
+		return decompressZstd(slice, dict)
+	default:
+		return nil, fmt.Errorf("unsupported compression %q", entry.Compression)
+	}
+}
+
+// PackToFile packs payloads into an APE executable and writes it atomically with 0755 permissions.
+func PackToFile(path string, payloads []Payload, opts Options) (*Manifest, error) {
+	data, manifest, err := Pack(payloads, opts)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".gape-pack-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	return manifest, nil
+}
+
+// Inspect reads the embedded APE manifest from a file path.
+func Inspect(path string) (*Manifest, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return InspectReader(f, info.Size())
+}
+
+// InspectReader reads the embedded APE manifest from an io.ReaderAt.
+func InspectReader(r io.ReaderAt, size int64) (*Manifest, error) {
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("ape: open zip directory: %w", err)
+	}
+	for _, f := range zr.File {
+		if f.Name == ManifestZipPath {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, fmt.Errorf("ape: open manifest: %w", err)
+			}
+			defer rc.Close()
+			var m Manifest
+			if err := json.NewDecoder(rc).Decode(&m); err != nil {
+				return nil, fmt.Errorf("ape: decode manifest: %w", err)
+			}
+			return &m, nil
+		}
+	}
+	return nil, errors.New("ape: manifest not found in zip archive")
+}
+
+// Verify checks the PE headers (if present), PKZIP integrity, byte offsets, and SHA-256 digests of every payload.
+func Verify(path string) (*Manifest, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	m, err := InspectReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	if m.Format != FormatVersion {
+		return nil, fmt.Errorf("ape: unexpected format %q", m.Format)
+	}
+	if m.HasBIOS {
+		if len(data) < biosSectorSize {
+			return nil, fmt.Errorf("ape: file too small for BIOS MBR (%d < %d)", len(data), biosSectorSize)
+		}
+		if !bytes.HasPrefix(data, []byte("MZqHpF='")) {
+			return nil, errors.New("ape: BIOS MBR missing MZqHpF=' real-mode jump prefix")
+		}
+		if data[biosSigOffset] != 0x55 || data[biosSigOffset+1] != 0xAA {
+			return nil, fmt.Errorf("ape: BIOS MBR missing 0x55AA signature (got %02x%02x)", data[biosSigOffset], data[biosSigOffset+1])
+		}
+	}
+	if m.HasWindowsPE {
+		if m.PESize <= 0 || m.PESize > int64(len(data)) {
+			return nil, fmt.Errorf("ape: invalid PE size %d", m.PESize)
+		}
+		if err := validatePE(data[:m.PESize]); err != nil {
+			return nil, fmt.Errorf("ape: invalid PE image: %w", err)
+		}
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("ape: invalid zip archive: %w", err)
+	}
+	zipEntries := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		zipEntries[f.Name] = f
+	}
+	for _, entry := range m.Entries {
+		if entry.Role == "pe" || entry.Role == "bios" {
+			continue
+		}
+		if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(data)) {
+			return nil, fmt.Errorf("ape: entry %s/%s out of bounds (%d+%d > %d)", entry.OS, entry.Arch, entry.Offset, entry.CompressedSize, len(data))
+		}
+		slice := data[entry.Offset : entry.Offset+entry.CompressedSize]
+		zf, ok := zipEntries[entry.ZipPath]
+		if !ok {
+			return nil, fmt.Errorf("ape: entry %s/%s missing zip entry %q", entry.OS, entry.Arch, entry.ZipPath)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, fmt.Errorf("ape: open zip entry %q: %w", entry.ZipPath, err)
+		}
+		zdata, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("ape: read zip entry %q: %w", entry.ZipPath, err)
+		}
+		if !bytes.Equal(slice, zdata) {
+			return nil, fmt.Errorf("ape: entry %s/%s raw offset slice does not match zip entry bytes", entry.OS, entry.Arch)
+		}
+		raw, err := decompressEntry(data, entry)
+		if err != nil {
+			return nil, fmt.Errorf("ape: decompress %s/%s: %w", entry.OS, entry.Arch, err)
+		}
+		if int64(len(raw)) != entry.UncompressedSize {
+			return nil, fmt.Errorf("ape: entry %s/%s uncompressed size mismatch (%d != %d)", entry.OS, entry.Arch, len(raw), entry.UncompressedSize)
+		}
+		sum := sha256.Sum256(raw)
+		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
+			return nil, fmt.Errorf("ape: entry %s/%s sha256 mismatch (%s != %s)", entry.OS, entry.Arch, got, entry.SHA256)
+		}
+	}
+	return m, nil
+}
+
+// Extract extracts the native executable for target from an APE file.
+func Extract(path string, target Target) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	m, err := InspectReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range m.Entries {
+		if entry.OS == target.OS && entry.Arch == target.Arch {
+			if entry.Role == "bios" {
+				if len(data) < biosSectorSize {
+					return nil, errors.New("ape: file too small for BIOS MBR")
+				}
+				out := make([]byte, biosSectorSize)
+				copy(out, data[:biosSectorSize])
+				return out, nil
+			}
+			if entry.Role == "pe" {
+				if m.PESize <= 0 || m.PESize > int64(len(data)) {
+					return nil, fmt.Errorf("ape: invalid PE size %d", m.PESize)
+				}
+				out := make([]byte, m.PESize)
+				copy(out, data[:m.PESize])
+				return out, nil
+			}
+			return decompressEntry(data, entry)
+		}
+	}
+	return nil, fmt.Errorf("ape: target %s not found in %s", target, path)
+}
+
+func gzipBytes(src []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	// Deterministic gzip header (zero mtime).
+	gw.ModTime = gw.ModTime.UTC()
+	if _, err := gw.Write(src); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
