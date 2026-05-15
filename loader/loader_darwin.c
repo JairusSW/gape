@@ -1,0 +1,1329 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+/*
+ * gape native fast-loader for macOS (arm64 & x86_64).
+ *
+ * Matches Cosmopolitan's ape-m1 in-memory execution architecture, extended with
+ * built-in RFC 8878 Zstd + cross-OS dictionary delta decompression:
+ *   - Uncompressed Mach-O (comp=0): loads directly from file into anonymous RAM
+ *     via pread + rebasing/binding + mprotect(RX) + sys_icache_invalidate.
+ *   - Zstd / Zstd+Delta Mach-O (comp=2): decompresses (optionally using the
+ *     native Windows PE or sibling arm64 base as a raw Zstd dictionary) directly
+ *     into RAM and loads the Mach-O in-process!
+ *       * ZERO disk writes, ZERO temp files, ZERO cache bloat
+ *       * ZERO second execve() and ZERO per-binary AMFI/syspolicyd scan (~24 ms saved!)
+ *       * Supports Go (LC_DYLD_INFO_ONLY, LC_MAIN, LC_UNIXTHREAD), TinyGo (lazy binds
+ *         + thread-local variables), and modern Apple ld/lld (LC_DYLD_CHAINED_FIXUPS).
+ *       * Automatically falls back to disk-cached execv() for unsupported Mach-O
+ *         features (e.g. Rosetta 2 cross-arch payload, non-PIE, ObjC, C++ ctors).
+ *   - Gzip payload (comp=1): execv()s cached binary on warm hit, or exits 125
+ *     so the shell stub handles gzip decompression on cold start.
+ *
+ * Invocation modes:
+ *   Shell mode:      gape-ldr --gape-run <self_path> <orig_argv0> <cache_dir> [args...]
+ *   Assimilate mode: gape-ldr --gape-assimilate <self_path> <dst_path>
+ *   Direct mode:     gape-ldr <self_path> [args...]
+ */
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/fixup-chains.h>
+#include <mach-o/loader.h>
+#include <mach/vm_prot.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "gape_hdr.h"
+
+#define ZSTD_STATIC_LINKING_ONLY
+#define ZSTD_NO_UNUSED_FUNCTIONS 1
+#define ZSTD_LEGACY_SUPPORT 0
+#define HUF_FORCE_DECOMPRESS_X1 1
+#define ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT 1
+#define ZSTD_DISABLE_ASM 1
+#define NDEBUG 1
+#include "third_party/zstddeclib.c"
+
+extern char **environ;
+
+#if defined(__aarch64__) || defined(__arm64__)
+#define TARGET_KEY       "#z:da "
+#define FALLBACK_KEY     "#z:dx "
+#define HOST_CPU_TYPE    CPU_TYPE_ARM64
+#elif defined(__x86_64__)
+#define TARGET_KEY       "#z:dx "
+#define HOST_CPU_TYPE    CPU_TYPE_X86_64
+#else
+#error "unsupported darwin architecture"
+#endif
+
+#define MAX_SEGS   32
+#define MAX_DYLIBS 64
+
+struct seg_info {
+    uint64_t  vmaddr;
+    uint64_t  vmsize;
+    uint64_t  fileoff;
+    uint64_t  filesize;
+    uint32_t  initprot;
+    uint32_t  maxprot;
+    uint32_t  flags;
+    int       is_pagezero;
+    int       is_text;
+    uintptr_t mapped_addr;
+    size_t    mapped_size;
+};
+
+struct dylib_req {
+    const char *path;
+    int         weak;
+};
+
+/* Thread-local variable (TLV) runtime support for TinyGo/C Mach-O binaries. */
+static const uint8_t *g_tlv_init_data = NULL;
+static size_t         g_tlv_init_size = 0;
+static size_t         g_tlv_total_size = 0;
+
+static void *gape_tlv_get_addr_c(struct tlv_descriptor *desc) __asm__("_gape_tlv_get_addr_c") __attribute__((used, noinline));
+static void *gape_tlv_get_addr_c(struct tlv_descriptor *desc) {
+    void *base = pthread_getspecific((pthread_key_t)desc->key);
+    if (!base) {
+        size_t sz = g_tlv_total_size ? g_tlv_total_size : 16;
+        base = calloc(1, sz);
+        if (!base) _exit(126);
+        if (g_tlv_init_data && g_tlv_init_size > 0) {
+            memcpy(base, g_tlv_init_data, g_tlv_init_size);
+        }
+        pthread_setspecific((pthread_key_t)desc->key, base);
+    }
+    return (uint8_t *)base + desc->offset;
+}
+
+#if defined(__aarch64__) || defined(__arm64__)
+__attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "stp x1,  x2,  [sp, #-16]!\n"
+        "stp x3,  x4,  [sp, #-16]!\n"
+        "stp x5,  x6,  [sp, #-16]!\n"
+        "stp x7,  x8,  [sp, #-16]!\n"
+        "stp x9,  x10, [sp, #-16]!\n"
+        "stp x11, x12, [sp, #-16]!\n"
+        "stp x13, x14, [sp, #-16]!\n"
+        "stp x15, x16, [sp, #-16]!\n"
+        "stp x17, x18, [sp, #-16]!\n"
+        "stp q0,  q1,  [sp, #-32]!\n"
+        "stp q2,  q3,  [sp, #-32]!\n"
+        "stp q4,  q5,  [sp, #-32]!\n"
+        "stp q6,  q7,  [sp, #-32]!\n"
+        "bl  _gape_tlv_get_addr_c\n"
+        "ldp q6,  q7,  [sp], #32\n"
+        "ldp q4,  q5,  [sp], #32\n"
+        "ldp q2,  q3,  [sp], #32\n"
+        "ldp q0,  q1,  [sp], #32\n"
+        "ldp x17, x18, [sp], #16\n"
+        "ldp x15, x16, [sp], #16\n"
+        "ldp x13, x14, [sp], #16\n"
+        "ldp x11, x12, [sp], #16\n"
+        "ldp x9,  x10, [sp], #16\n"
+        "ldp x7,  x8,  [sp], #16\n"
+        "ldp x5,  x6,  [sp], #16\n"
+        "ldp x3,  x4,  [sp], #16\n"
+        "ldp x1,  x2,  [sp], #16\n"
+        "ldp x29, x30, [sp], #16\n"
+        "ret\n"
+    );
+}
+#elif defined(__x86_64__)
+__attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
+    __asm__ volatile(
+        "push %rbp\n"
+        "mov  %rsp, %rbp\n"
+        "push %rcx\n"
+        "push %rdx\n"
+        "push %rsi\n"
+        "push %rdi\n"
+        "push %r8\n"
+        "push %r9\n"
+        "push %r10\n"
+        "push %r11\n"
+        "sub  $128, %rsp\n"
+        "movdqu %xmm0,   0(%rsp)\n"
+        "movdqu %xmm1,  16(%rsp)\n"
+        "movdqu %xmm2,  32(%rsp)\n"
+        "movdqu %xmm3,  48(%rsp)\n"
+        "movdqu %xmm4,  64(%rsp)\n"
+        "movdqu %xmm5,  80(%rsp)\n"
+        "movdqu %xmm6,  96(%rsp)\n"
+        "movdqu %xmm7, 112(%rsp)\n"
+        "call _gape_tlv_get_addr_c\n"
+        "movdqu   0(%rsp), %xmm0\n"
+        "movdqu  16(%rsp), %xmm1\n"
+        "movdqu  32(%rsp), %xmm2\n"
+        "movdqu  48(%rsp), %xmm3\n"
+        "movdqu  64(%rsp), %xmm4\n"
+        "movdqu  80(%rsp), %xmm5\n"
+        "movdqu  96(%rsp), %xmm6\n"
+        "movdqu 112(%rsp), %xmm7\n"
+        "add  $128, %rsp\n"
+        "pop  %r11\n"
+        "pop  %r10\n"
+        "pop  %r9\n"
+        "pop  %r8\n"
+        "pop  %rdi\n"
+        "pop  %rsi\n"
+        "pop  %rdx\n"
+        "pop  %rcx\n"
+        "pop  %rbp\n"
+        "ret\n"
+    );
+}
+#endif
+
+static int pread_all(int fd, void *buf, size_t len, uint64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = pread(fd, p, len, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        p += (size_t)r;
+        off += (uint64_t)r;
+        len -= (size_t)r;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const uint8_t *buf, size_t len) {
+    while (len > 0) {
+        ssize_t w = write(fd, buf, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        buf += (size_t)w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
+static void ensure_dir(const char *path) {
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0700);
+}
+
+static inline size_t align_up(uint64_t v, size_t a) {
+    return (size_t)((v + a - 1) & ~(uint64_t)(a - 1));
+}
+
+/* Unified payload source: either a file slice [sfd, off, len) or an in-memory buffer [mem, len). */
+struct payload_src {
+    int            sfd;
+    uint64_t       file_off;
+    const uint8_t *mem;
+    uint64_t       len;
+};
+
+static int src_read(const struct payload_src *src, void *dst, size_t n, uint64_t off) {
+    if (off + n > src->len) return -1;
+    if (src->mem) {
+        memcpy(dst, src->mem + off, n);
+        return 0;
+    }
+    return pread_all(src->sfd, dst, n, src->file_off + off);
+}
+
+static int read_uleb128(const uint8_t **pp, const uint8_t *end, uint64_t *out) {
+    uint64_t result = 0;
+    unsigned shift = 0;
+    const uint8_t *p = *pp;
+    while (p < end) {
+        uint8_t byte = *p++;
+        if (shift >= 64) return -1;
+        result |= (uint64_t)(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) {
+            *pp = p;
+            *out = result;
+            return 0;
+        }
+        shift += 7;
+    }
+    return -1;
+}
+
+static int read_sleb128(const uint8_t **pp, const uint8_t *end, int64_t *out) {
+    int64_t result = 0;
+    unsigned shift = 0;
+    const uint8_t *p = *pp;
+    uint8_t byte = 0;
+    while (p < end) {
+        byte = *p++;
+        if (shift >= 64) return -1;
+        result |= (int64_t)(byte & 0x7F) << shift;
+        shift += 7;
+        if ((byte & 0x80) == 0) {
+            if (shift < 64 && (byte & 0x40)) {
+                result |= -(int64_t)(1ULL << shift);
+            }
+            *pp = p;
+            *out = result;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int resolve_symbol(void **handles, int ndylibs, int lib_ordinal, const char *sym_name, int weak, uintptr_t *out) {
+    if (!sym_name || !sym_name[0]) return -1;
+    if (strcmp(sym_name, "dyld_stub_binder") == 0 ||
+        strcmp(sym_name, "_dyld_stub_binder") == 0 ||
+        strcmp(sym_name, "__tlv_bootstrap") == 0) {
+        *out = 0;
+        return 0;
+    }
+    const char *lookup = (sym_name[0] == '_') ? sym_name + 1 : sym_name;
+    void *sym = NULL;
+
+    if (lib_ordinal >= 1 && lib_ordinal <= ndylibs) {
+        void *h = handles[lib_ordinal - 1];
+        if (h) sym = dlsym(h, lookup);
+        if (!sym) sym = dlsym(RTLD_DEFAULT, lookup);
+    } else if (lib_ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP || lib_ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
+        sym = dlsym(RTLD_DEFAULT, lookup);
+    } else {
+        return -1;
+    }
+
+    if (!sym) {
+        if (weak) {
+            *out = 0;
+            return 0;
+        }
+        return -1;
+    }
+    *out = (uintptr_t)sym;
+    return 0;
+}
+
+static int do_rebase_at(struct seg_info *segs, int nsegs, int seg_index, uint64_t seg_offset, uint8_t type, int64_t slide) {
+    if (seg_index < 0 || seg_index >= nsegs || segs[seg_index].is_pagezero) return -1;
+    if (seg_offset + 8 > segs[seg_index].mapped_size) return -1;
+    uint8_t *loc = (uint8_t *)(segs[seg_index].mapped_addr + seg_offset);
+    if (type == REBASE_TYPE_POINTER) {
+        uint64_t val;
+        memcpy(&val, loc, 8);
+        val = (uint64_t)((int64_t)val + slide);
+        memcpy(loc, &val, 8);
+        return 0;
+    }
+    return -1;
+}
+
+static int apply_rebase_stream(const uint8_t *data, size_t size, struct seg_info *segs, int nsegs, int64_t slide) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + size;
+    uint8_t type = 0;
+    int seg_index = 0;
+    uint64_t seg_offset = 0;
+
+    while (p < end) {
+        uint8_t op = *p & REBASE_OPCODE_MASK;
+        uint8_t imm = *p & REBASE_IMMEDIATE_MASK;
+        p++;
+        switch (op) {
+        case REBASE_OPCODE_DONE:
+            return 0;
+        case REBASE_OPCODE_SET_TYPE_IMM:
+            type = imm;
+            break;
+        case REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            seg_index = imm;
+            if (read_uleb128(&p, end, &seg_offset) != 0) return -1;
+            break;
+        case REBASE_OPCODE_ADD_ADDR_ULEB: {
+            uint64_t delta;
+            if (read_uleb128(&p, end, &delta) != 0) return -1;
+            seg_offset += delta;
+            break;
+        }
+        case REBASE_OPCODE_ADD_ADDR_IMM_SCALED:
+            seg_offset += (uint64_t)imm * 8;
+            break;
+        case REBASE_OPCODE_DO_REBASE_IMM_TIMES:
+            for (uint8_t i = 0; i < imm; i++) {
+                if (do_rebase_at(segs, nsegs, seg_index, seg_offset, type, slide) != 0) return -1;
+                seg_offset += 8;
+            }
+            break;
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES: {
+            uint64_t count;
+            if (read_uleb128(&p, end, &count) != 0) return -1;
+            for (uint64_t i = 0; i < count; i++) {
+                if (do_rebase_at(segs, nsegs, seg_index, seg_offset, type, slide) != 0) return -1;
+                seg_offset += 8;
+            }
+            break;
+        }
+        case REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB: {
+            uint64_t delta;
+            if (do_rebase_at(segs, nsegs, seg_index, seg_offset, type, slide) != 0) return -1;
+            if (read_uleb128(&p, end, &delta) != 0) return -1;
+            seg_offset += 8 + delta;
+            break;
+        }
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB: {
+            uint64_t count, skip;
+            if (read_uleb128(&p, end, &count) != 0) return -1;
+            if (read_uleb128(&p, end, &skip) != 0) return -1;
+            for (uint64_t i = 0; i < count; i++) {
+                if (do_rebase_at(segs, nsegs, seg_index, seg_offset, type, slide) != 0) return -1;
+                seg_offset += 8 + skip;
+            }
+            break;
+        }
+        default:
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int do_bind_at(
+    struct seg_info *segs, int nsegs, void **handles, int ndylibs,
+    int seg_index, uint64_t seg_offset, uint8_t type,
+    int lib_ordinal, const char *sym_name, uint8_t sym_flags, int64_t addend
+) {
+    if (type != BIND_TYPE_POINTER) return -1;
+    if (seg_index < 0 || seg_index >= nsegs || segs[seg_index].is_pagezero) return -1;
+    if (seg_offset + 8 > segs[seg_index].mapped_size) return -1;
+    uintptr_t addr = 0;
+    if (resolve_symbol(handles, ndylibs, lib_ordinal, sym_name, (sym_flags & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0, &addr) != 0) {
+        return -1;
+    }
+    uint64_t val = (uint64_t)(addr + (uintptr_t)addend);
+    memcpy((uint8_t *)(segs[seg_index].mapped_addr + seg_offset), &val, 8);
+    return 0;
+}
+
+static int apply_bind_stream(
+    const uint8_t *data, size_t size, int is_lazy,
+    struct seg_info *segs, int nsegs, void **handles, int ndylibs
+) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + size;
+    int lib_ordinal = 0;
+    const char *sym_name = NULL;
+    uint8_t sym_flags = 0;
+    uint8_t type = BIND_TYPE_POINTER;
+    int64_t addend = 0;
+    int seg_index = 0;
+    uint64_t seg_offset = 0;
+
+    while (p < end) {
+        uint8_t op = *p & BIND_OPCODE_MASK;
+        uint8_t imm = *p & BIND_IMMEDIATE_MASK;
+        p++;
+        switch (op) {
+        case BIND_OPCODE_DONE:
+            if (!is_lazy) return 0;
+            addend = 0;
+            type = BIND_TYPE_POINTER;
+            break;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
+            lib_ordinal = imm;
+            break;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: {
+            uint64_t v;
+            if (read_uleb128(&p, end, &v) != 0) return -1;
+            lib_ordinal = (int)v;
+            break;
+        }
+        case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
+            lib_ordinal = (imm == 0) ? 0 : (int)(int8_t)(0xF0 | imm);
+            break;
+        case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
+            sym_flags = imm;
+            sym_name = (const char *)p;
+            while (p < end && *p != '\0') p++;
+            if (p >= end) return -1;
+            p++;
+            break;
+        case BIND_OPCODE_SET_TYPE_IMM:
+            type = imm;
+            break;
+        case BIND_OPCODE_SET_ADDEND_SLEB:
+            if (read_sleb128(&p, end, &addend) != 0) return -1;
+            break;
+        case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            seg_index = imm;
+            if (read_uleb128(&p, end, &seg_offset) != 0) return -1;
+            break;
+        case BIND_OPCODE_ADD_ADDR_ULEB: {
+            uint64_t delta;
+            if (read_uleb128(&p, end, &delta) != 0) return -1;
+            seg_offset += delta;
+            break;
+        }
+        case BIND_OPCODE_DO_BIND:
+            if (do_bind_at(segs, nsegs, handles, ndylibs, seg_index, seg_offset, type, lib_ordinal, sym_name, sym_flags, addend) != 0) return -1;
+            seg_offset += 8;
+            break;
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: {
+            uint64_t delta;
+            if (do_bind_at(segs, nsegs, handles, ndylibs, seg_index, seg_offset, type, lib_ordinal, sym_name, sym_flags, addend) != 0) return -1;
+            if (read_uleb128(&p, end, &delta) != 0) return -1;
+            seg_offset += 8 + delta;
+            break;
+        }
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
+            if (do_bind_at(segs, nsegs, handles, ndylibs, seg_index, seg_offset, type, lib_ordinal, sym_name, sym_flags, addend) != 0) return -1;
+            seg_offset += 8 + (uint64_t)imm * 8;
+            break;
+        case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: {
+            uint64_t count, skip;
+            if (read_uleb128(&p, end, &count) != 0) return -1;
+            if (read_uleb128(&p, end, &skip) != 0) return -1;
+            for (uint64_t i = 0; i < count; i++) {
+                if (do_bind_at(segs, nsegs, handles, ndylibs, seg_index, seg_offset, type, lib_ordinal, sym_name, sym_flags, addend) != 0) return -1;
+                seg_offset += 8 + skip;
+            }
+            break;
+        }
+        default:
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int apply_chained_fixups(
+    const uint8_t *data, size_t size,
+    uintptr_t base_addr, size_t span, int64_t slide,
+    void **handles, int ndylibs
+) {
+    if (size < sizeof(struct dyld_chained_fixups_header)) return -1;
+    const struct dyld_chained_fixups_header *hdr = (const struct dyld_chained_fixups_header *)data;
+    if (hdr->fixups_version != 0 || hdr->symbols_format != 0) return -1;
+    if (hdr->starts_offset >= size || hdr->imports_offset > size || hdr->symbols_offset > size) return -1;
+
+    uintptr_t *imports = NULL;
+    if (hdr->imports_count > 0) {
+        imports = calloc(hdr->imports_count, sizeof(uintptr_t));
+        if (!imports) return -1;
+    }
+
+    const uint8_t *imp_base = data + hdr->imports_offset;
+    const char *sym_base = (const char *)(data + hdr->symbols_offset);
+    size_t sym_max = size - hdr->symbols_offset;
+
+    for (uint32_t i = 0; i < hdr->imports_count; i++) {
+        int lib_ordinal = 0;
+        int weak = 0;
+        uint32_t name_off = 0;
+        int64_t addend = 0;
+
+        if (hdr->imports_format == DYLD_CHAINED_IMPORT) {
+            if (hdr->imports_offset + (size_t)(i + 1) * sizeof(struct dyld_chained_import) > size) goto fail;
+            const struct dyld_chained_import *imp = &((const struct dyld_chained_import *)imp_base)[i];
+            lib_ordinal = (int)(int8_t)imp->lib_ordinal;
+            weak = (int)imp->weak_import;
+            name_off = imp->name_offset;
+        } else if (hdr->imports_format == DYLD_CHAINED_IMPORT_ADDEND) {
+            if (hdr->imports_offset + (size_t)(i + 1) * sizeof(struct dyld_chained_import_addend) > size) goto fail;
+            const struct dyld_chained_import_addend *imp = &((const struct dyld_chained_import_addend *)imp_base)[i];
+            lib_ordinal = (int)(int8_t)imp->lib_ordinal;
+            weak = (int)imp->weak_import;
+            name_off = imp->name_offset;
+            addend = imp->addend;
+        } else if (hdr->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) {
+            if (hdr->imports_offset + (size_t)(i + 1) * sizeof(struct dyld_chained_import_addend64) > size) goto fail;
+            const struct dyld_chained_import_addend64 *imp = &((const struct dyld_chained_import_addend64 *)imp_base)[i];
+            lib_ordinal = (int)(int16_t)imp->lib_ordinal;
+            weak = (int)imp->weak_import;
+            name_off = (uint32_t)imp->name_offset;
+            addend = (int64_t)imp->addend;
+        } else {
+            goto fail;
+        }
+        if (name_off >= sym_max) goto fail;
+        uintptr_t addr = 0;
+        if (resolve_symbol(handles, ndylibs, lib_ordinal, sym_base + name_off, weak, &addr) != 0) goto fail;
+        imports[i] = addr + (uintptr_t)addend;
+    }
+
+    const uint8_t *starts_base = data + hdr->starts_offset;
+    size_t starts_avail = size - hdr->starts_offset;
+    if (starts_avail < sizeof(struct dyld_chained_starts_in_image)) goto fail;
+    const struct dyld_chained_starts_in_image *img_starts = (const struct dyld_chained_starts_in_image *)starts_base;
+    if (sizeof(uint32_t) + (size_t)img_starts->seg_count * sizeof(uint32_t) > starts_avail) goto fail;
+
+    for (uint32_t s = 0; s < img_starts->seg_count; s++) {
+        uint32_t seg_off = img_starts->seg_info_offset[s];
+        if (seg_off == 0) continue;
+        if (seg_off + sizeof(struct dyld_chained_starts_in_segment) > starts_avail) goto fail;
+        const struct dyld_chained_starts_in_segment *ss = (const struct dyld_chained_starts_in_segment *)(starts_base + seg_off);
+        if (ss->pointer_format != DYLD_CHAINED_PTR_64 && ss->pointer_format != DYLD_CHAINED_PTR_64_OFFSET) {
+            goto fail;
+        }
+        if (seg_off + offsetof(struct dyld_chained_starts_in_segment, page_start) + (size_t)ss->page_count * sizeof(uint16_t) > starts_avail) {
+            goto fail;
+        }
+
+        for (uint16_t pg = 0; pg < ss->page_count; pg++) {
+            uint16_t start = ss->page_start[pg];
+            if (start == DYLD_CHAINED_PTR_START_NONE) continue;
+            if (start & DYLD_CHAINED_PTR_START_MULTI) goto fail;
+
+            uint64_t rel = ss->segment_offset + (uint64_t)pg * ss->page_size + start;
+            for (;;) {
+                if (rel + 8 > span) goto fail;
+                uint8_t *loc = (uint8_t *)(base_addr + rel);
+                uint64_t raw;
+                memcpy(&raw, loc, 8);
+                uint64_t is_bind = raw >> 63;
+                uint64_t next = (raw >> 51) & 0xFFFULL;
+                uint64_t out_val;
+                if (is_bind) {
+                    uint32_t ord = (uint32_t)(raw & 0xFFFFFFULL);
+                    uint64_t add = (raw >> 24) & 0xFFULL;
+                    if (ord >= hdr->imports_count) goto fail;
+                    out_val = (uint64_t)(imports[ord] + add);
+                } else {
+                    uint64_t target = raw & 0xFFFFFFFFFULL;
+                    uint64_t high8 = (raw >> 36) & 0xFFULL;
+                    if (ss->pointer_format == DYLD_CHAINED_PTR_64_OFFSET) {
+                        out_val = ((uint64_t)base_addr + target) | (high8 << 56);
+                    } else {
+                        out_val = (uint64_t)((int64_t)target + slide) | (high8 << 56);
+                    }
+                }
+                memcpy(loc, &out_val, 8);
+                if (next == 0) break;
+                rel += next * 4;
+            }
+        }
+    }
+
+    free(imports);
+    return 0;
+
+fail:
+    free(imports);
+    return -1;
+}
+
+static const uint8_t *locate_linkedit_slice(
+    struct seg_info *segs, int nsegs, uint32_t fileoff, uint32_t filesize,
+    const struct payload_src *src, uint8_t **allocated
+) {
+    *allocated = NULL;
+    if (filesize == 0) return NULL;
+    if ((uint64_t)fileoff + (uint64_t)filesize > src->len) return NULL;
+
+    for (int i = 0; i < nsegs; i++) {
+        if (segs[i].is_pagezero || segs[i].mapped_size == 0) continue;
+        if ((uint64_t)fileoff >= segs[i].fileoff &&
+            (uint64_t)fileoff + (uint64_t)filesize <= segs[i].fileoff + segs[i].filesize) {
+            return (const uint8_t *)(segs[i].mapped_addr + ((uint64_t)fileoff - segs[i].fileoff));
+        }
+    }
+    if (src->mem) {
+        return src->mem + fileoff;
+    }
+    uint8_t *buf = malloc(filesize);
+    if (!buf) return NULL;
+    if (src_read(src, buf, filesize, fileoff) != 0) {
+        free(buf);
+        return NULL;
+    }
+    *allocated = buf;
+    return buf;
+}
+
+#if defined(__x86_64__)
+__attribute__((noreturn, noinline))
+static void jump_unixthread_x86_64(uintptr_t entry, int argc, char **vec, size_t nptrs) {
+    size_t words = 1 + nptrs;
+    size_t bytes = ((words * sizeof(uint64_t)) + 15) & ~(size_t)15;
+    uint64_t *frame = (uint64_t *)__builtin_alloca(bytes);
+    frame[0] = (uint64_t)(uint32_t)argc;
+    for (size_t i = 0; i < nptrs; i++) {
+        frame[1 + i] = (uint64_t)(uintptr_t)vec[i];
+    }
+    __asm__ volatile(
+        "mov %0, %%rsp\n"
+        "xor %%rbp, %%rbp\n"
+        "jmp *%1\n"
+        :
+        : "r"(frame), "r"(entry)
+        : "memory"
+    );
+    __builtin_unreachable();
+}
+#endif
+
+/*
+ * Decompress a Zstd payload (with optional raw or Zstd-compressed base dictionary)
+ * directly into an anonymous mmap buffer of size e->raw.
+ * Returns MAP_FAILED on error.
+ */
+static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e) {
+    if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return MAP_FAILED;
+    if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return MAP_FAILED;
+
+    void *file_map = mmap(NULL, (size_t)file_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+    if (file_map == MAP_FAILED) return MAP_FAILED;
+    const uint8_t *fbytes = (const uint8_t *)file_map;
+
+    void *dctx_mem = mmap(NULL, 262144, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (dctx_mem == MAP_FAILED) {
+        munmap(file_map, (size_t)file_size);
+        return MAP_FAILED;
+    }
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(dctx_mem, 262144);
+    if (!dctx) {
+        munmap(dctx_mem, 262144);
+        munmap(file_map, (size_t)file_size);
+        return MAP_FAILED;
+    }
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+
+    const uint8_t *dict_ptr = NULL;
+    size_t dict_len = 0;
+    uint8_t *dict_alloc = NULL;
+    size_t dict_alloc_len = 0;
+
+    if (e->dlen > 0) {
+        if (e->dflags == GAPE_DICT_RAW) {
+            dict_ptr = fbytes + e->doff;
+            dict_len = (size_t)e->dlen;
+        } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
+            void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (dm == MAP_FAILED) {
+                munmap(dctx_mem, 262144);
+                munmap(file_map, (size_t)file_size);
+                return MAP_FAILED;
+            }
+            size_t dn = ZSTD_decompressDCtx(dctx, dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
+            if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
+                munmap(dm, (size_t)e->draw);
+                munmap(dctx_mem, 262144);
+                munmap(file_map, (size_t)file_size);
+                return MAP_FAILED;
+            }
+            dict_alloc = (uint8_t *)dm;
+            dict_alloc_len = (size_t)e->draw;
+            dict_ptr = dict_alloc;
+            dict_len = dict_alloc_len;
+        } else {
+            munmap(dctx_mem, 262144);
+            munmap(file_map, (size_t)file_size);
+            return MAP_FAILED;
+        }
+    }
+
+    void *out = mmap(NULL, (size_t)e->raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (out == MAP_FAILED) {
+        if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
+        munmap(dctx_mem, 262144);
+        munmap(file_map, (size_t)file_size);
+        return MAP_FAILED;
+    }
+
+    size_t rn;
+    if (dict_ptr && dict_len > 0) {
+        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+        rn = ZSTD_decompress_usingDict(dctx, out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, out, (size_t)e->raw, fbytes + e->off, (size_t)e->len);
+    }
+
+    if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
+    munmap(dctx_mem, 262144);
+    munmap(file_map, (size_t)file_size);
+
+    if (ZSTD_isError(rn) || rn != (size_t)e->raw) {
+        munmap(out, (size_t)e->raw);
+        return MAP_FAILED;
+    }
+    return (uint8_t *)out;
+}
+
+/*
+ * Loads and executes a 64-bit PIE Mach-O directly from src (file or RAM buffer).
+ * If mem_to_unmap != NULL, unmaps it before transferring control to entry.
+ * Never returns on success; returns -1 cleanly on unsupported Mach-O features.
+ */
+static int exec_macho_in_memory(
+    const struct payload_src *src, int sfd_to_close,
+    void *mem_to_unmap, size_t mem_to_unmap_len,
+    const char *self_path, int child_argc, char **child_argv
+) {
+    if (src->len < sizeof(struct mach_header_64)) return -1;
+
+    struct mach_header_64 mh;
+    if (src_read(src, &mh, sizeof(mh), 0) != 0) return -1;
+
+    if (mh.magic != MH_MAGIC_64) return -1;
+    if (mh.cputype != HOST_CPU_TYPE) return -1;
+    if (mh.filetype != MH_EXECUTE) return -1;
+    if ((mh.flags & MH_PIE) == 0) return -1;
+    if (mh.sizeofcmds == 0 || mh.sizeofcmds > 1024 * 1024) return -1;
+    if (sizeof(mh) + (uint64_t)mh.sizeofcmds > src->len) return -1;
+
+    uint8_t *cmds = malloc(mh.sizeofcmds);
+    if (!cmds) return -1;
+    if (src_read(src, cmds, mh.sizeofcmds, sizeof(mh)) != 0) {
+        free(cmds);
+        return -1;
+    }
+
+    long pagesz_l = sysconf(_SC_PAGESIZE);
+    size_t pagesz = (pagesz_l > 0) ? (size_t)pagesz_l : 16384;
+
+    struct seg_info segs[MAX_SEGS];
+    int nsegs = 0;
+    struct dylib_req dylibs[MAX_DYLIBS];
+    int ndylibs = 0;
+
+    uint64_t min_vm = UINT64_MAX;
+    uint64_t max_vm = 0;
+    int text_seg_idx = -1;
+
+    int has_lc_main = 0;
+    uint64_t entry_off = 0;
+    int has_unixthread = 0;
+    uint64_t unixthread_rip = 0;
+
+    int has_dyld_info = 0;
+    struct dyld_info_command dyld_info;
+    memset(&dyld_info, 0, sizeof(dyld_info));
+
+    int has_chained_fixups = 0;
+    struct linkedit_data_command chained_fixups;
+    memset(&chained_fixups, 0, sizeof(chained_fixups));
+
+    int has_tlv = 0;
+    uint64_t tlv_vars_vm = 0, tlv_vars_size = 0;
+    uint64_t tlv_init_vm = 0, tlv_init_size = 0;
+    uint64_t tlv_bss_vm = 0,  tlv_bss_size = 0;
+
+    const uint8_t *cur = cmds;
+    const uint8_t *cmds_end = cmds + mh.sizeofcmds;
+
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (cur + sizeof(struct load_command) > cmds_end) goto fail_cmds;
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmdsize < sizeof(struct load_command) || cur + lc->cmdsize > cmds_end) goto fail_cmds;
+
+        switch (lc->cmd) {
+        case LC_SEGMENT_64: {
+            if (nsegs >= MAX_SEGS || lc->cmdsize < sizeof(struct segment_command_64)) goto fail_cmds;
+            const struct segment_command_64 *sc = (const struct segment_command_64 *)cur;
+            struct seg_info *si = &segs[nsegs];
+            memset(si, 0, sizeof(*si));
+            si->vmaddr = sc->vmaddr;
+            si->vmsize = sc->vmsize;
+            si->fileoff = sc->fileoff;
+            si->filesize = sc->filesize;
+            si->initprot = (uint32_t)sc->initprot;
+            si->maxprot = (uint32_t)sc->maxprot;
+            si->flags = sc->flags;
+
+            if (strncmp(sc->segname, "__PAGEZERO", 16) == 0) {
+                si->is_pagezero = 1;
+            } else {
+                if (sc->filesize > sc->vmsize) goto fail_cmds;
+                if (sc->fileoff > src->len || sc->filesize > src->len - sc->fileoff) goto fail_cmds;
+                if (strncmp(sc->segname, "__TEXT", 16) == 0) {
+                    si->is_text = 1;
+                    text_seg_idx = nsegs;
+                }
+                if (sc->vmsize > 0) {
+                    size_t aligned_vm = align_up(sc->vmsize, pagesz);
+                    if (aligned_vm < sc->vmsize || sc->vmaddr > UINT64_MAX - aligned_vm) goto fail_cmds;
+                    if (sc->vmaddr < min_vm) min_vm = sc->vmaddr;
+                    uint64_t seg_end = sc->vmaddr + aligned_vm;
+                    if (seg_end > max_vm) max_vm = seg_end;
+                }
+                if (sizeof(struct segment_command_64) + (size_t)sc->nsects * sizeof(struct section_64) > lc->cmdsize) {
+                    goto fail_cmds;
+                }
+                const struct section_64 *secs = (const struct section_64 *)(sc + 1);
+                for (uint32_t s = 0; s < sc->nsects; s++) {
+                    uint32_t stype = secs[s].flags & SECTION_TYPE;
+                    if (stype == S_MOD_INIT_FUNC_POINTERS || stype == S_INIT_FUNC_OFFSETS) {
+                        goto fail_cmds;
+                    }
+                    if (strncmp(secs[s].sectname, "__objc_", 7) == 0) {
+                        goto fail_cmds;
+                    }
+                    if (stype == S_THREAD_LOCAL_VARIABLES) {
+                        has_tlv = 1;
+                        tlv_vars_vm = secs[s].addr;
+                        tlv_vars_size = secs[s].size;
+                    } else if (stype == S_THREAD_LOCAL_REGULAR) {
+                        tlv_init_vm = secs[s].addr;
+                        tlv_init_size = secs[s].size;
+                    } else if (stype == S_THREAD_LOCAL_ZEROFILL) {
+                        tlv_bss_vm = secs[s].addr;
+                        tlv_bss_size = secs[s].size;
+                    }
+                }
+            }
+            nsegs++;
+            break;
+        }
+        case LC_LOAD_DYLIB:
+        case LC_LOAD_WEAK_DYLIB:
+        case LC_REEXPORT_DYLIB:
+        case LC_LAZY_LOAD_DYLIB: {
+            if (ndylibs >= MAX_DYLIBS || lc->cmdsize < sizeof(struct dylib_command)) goto fail_cmds;
+            const struct dylib_command *dc = (const struct dylib_command *)cur;
+            uint32_t noff = dc->dylib.name.offset;
+            if (noff >= lc->cmdsize) goto fail_cmds;
+            const char *name = (const char *)(cur + noff);
+            size_t maxlen = lc->cmdsize - noff;
+            if (!memchr(name, '\0', maxlen)) goto fail_cmds;
+            dylibs[ndylibs].path = name;
+            dylibs[ndylibs].weak = (lc->cmd == LC_LOAD_WEAK_DYLIB);
+            ndylibs++;
+            break;
+        }
+        case LC_MAIN: {
+            if (lc->cmdsize < sizeof(struct entry_point_command)) goto fail_cmds;
+            const struct entry_point_command *ep = (const struct entry_point_command *)cur;
+            has_lc_main = 1;
+            entry_off = ep->entryoff;
+            break;
+        }
+        case LC_UNIXTHREAD: {
+#if defined(__x86_64__)
+            if (lc->cmdsize < 16 + 17 * sizeof(uint64_t)) goto fail_cmds;
+            const uint32_t *u32 = (const uint32_t *)(cur + sizeof(struct load_command));
+            uint32_t flavor = u32[0];
+            uint32_t count = u32[1];
+            if (flavor != 4 || count < 34) goto fail_cmds;
+            const uint64_t *regs = (const uint64_t *)(cur + 16);
+            unixthread_rip = regs[16];
+            has_unixthread = 1;
+#else
+            goto fail_cmds;
+#endif
+            break;
+        }
+        case LC_DYLD_INFO:
+        case LC_DYLD_INFO_ONLY: {
+            if (lc->cmdsize < sizeof(struct dyld_info_command)) goto fail_cmds;
+            memcpy(&dyld_info, cur, sizeof(dyld_info));
+            if (dyld_info.weak_bind_size > 0) goto fail_cmds;
+            has_dyld_info = 1;
+            break;
+        }
+        case LC_DYLD_CHAINED_FIXUPS: {
+            if (lc->cmdsize < sizeof(struct linkedit_data_command)) goto fail_cmds;
+            memcpy(&chained_fixups, cur, sizeof(chained_fixups));
+            has_chained_fixups = 1;
+            break;
+        }
+        case LC_SYMTAB:
+        case LC_DYSYMTAB:
+        case LC_LOAD_DYLINKER:
+        case LC_UUID:
+        case LC_BUILD_VERSION:
+        case LC_VERSION_MIN_MACOSX:
+        case LC_SOURCE_VERSION:
+        case LC_FUNCTION_STARTS:
+        case LC_DATA_IN_CODE:
+        case LC_CODE_SIGNATURE:
+        case LC_DYLD_EXPORTS_TRIE:
+        case LC_SEGMENT_SPLIT_INFO:
+        case LC_NOTE:
+        case LC_LINKER_OPTIMIZATION_HINT:
+            break;
+        default:
+            if (lc->cmd & LC_REQ_DYLD) goto fail_cmds;
+            break;
+        }
+        cur += lc->cmdsize;
+    }
+
+    if (text_seg_idx < 0 || min_vm >= max_vm) goto fail_cmds;
+    if (!has_lc_main && !has_unixthread) goto fail_cmds;
+    if (has_unixthread && (unixthread_rip < min_vm || unixthread_rip >= max_vm)) goto fail_cmds;
+    if (!has_dyld_info && !has_chained_fixups) goto fail_cmds;
+
+    size_t span = (size_t)(max_vm - min_vm);
+    void *base = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) goto fail_cmds;
+
+    uintptr_t base_addr = (uintptr_t)base;
+    int64_t slide = (int64_t)(base_addr - min_vm);
+
+    for (int i = 0; i < nsegs; i++) {
+        if (segs[i].is_pagezero || segs[i].vmsize == 0) continue;
+        uintptr_t seg_addr = base_addr + (uintptr_t)(segs[i].vmaddr - min_vm);
+        size_t map_sz = align_up(segs[i].vmsize, pagesz);
+        if ((seg_addr & (pagesz - 1)) != 0 || seg_addr + map_sz > base_addr + span) {
+            goto fail_unmap;
+        }
+        void *m = mmap((void *)seg_addr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) goto fail_unmap;
+        segs[i].mapped_addr = seg_addr;
+        segs[i].mapped_size = map_sz;
+        if (segs[i].filesize > 0) {
+            if (src_read(src, (void *)seg_addr, (size_t)segs[i].filesize, segs[i].fileoff) != 0) {
+                goto fail_unmap;
+            }
+        }
+    }
+
+    void *handles[MAX_DYLIBS];
+    memset(handles, 0, sizeof(handles));
+    for (int i = 0; i < ndylibs; i++) {
+        void *h = dlopen(dylibs[i].path, RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) {
+            h = dlopen(dylibs[i].path, RTLD_LAZY | RTLD_GLOBAL);
+        }
+        if (!h && !dylibs[i].weak) goto fail_unmap;
+        handles[i] = h;
+    }
+
+    if (has_dyld_info) {
+        if (dyld_info.rebase_size > 0) {
+            uint8_t *alloc_buf = NULL;
+            const uint8_t *buf = locate_linkedit_slice(segs, nsegs, dyld_info.rebase_off, dyld_info.rebase_size, src, &alloc_buf);
+            int rc = buf ? apply_rebase_stream(buf, dyld_info.rebase_size, segs, nsegs, slide) : -1;
+            free(alloc_buf);
+            if (rc != 0) goto fail_unmap;
+        }
+        if (dyld_info.bind_size > 0) {
+            uint8_t *alloc_buf = NULL;
+            const uint8_t *buf = locate_linkedit_slice(segs, nsegs, dyld_info.bind_off, dyld_info.bind_size, src, &alloc_buf);
+            int rc = buf ? apply_bind_stream(buf, dyld_info.bind_size, 0, segs, nsegs, handles, ndylibs) : -1;
+            free(alloc_buf);
+            if (rc != 0) goto fail_unmap;
+        }
+        if (dyld_info.lazy_bind_size > 0) {
+            uint8_t *alloc_buf = NULL;
+            const uint8_t *buf = locate_linkedit_slice(segs, nsegs, dyld_info.lazy_bind_off, dyld_info.lazy_bind_size, src, &alloc_buf);
+            int rc = buf ? apply_bind_stream(buf, dyld_info.lazy_bind_size, 1, segs, nsegs, handles, ndylibs) : -1;
+            free(alloc_buf);
+            if (rc != 0) goto fail_unmap;
+        }
+    } else if (has_chained_fixups && chained_fixups.datasize > 0) {
+        uint8_t *alloc_buf = NULL;
+        const uint8_t *buf = locate_linkedit_slice(segs, nsegs, chained_fixups.dataoff, chained_fixups.datasize, src, &alloc_buf);
+        int rc = buf ? apply_chained_fixups(buf, chained_fixups.datasize, base_addr, span, slide, handles, ndylibs) : -1;
+        free(alloc_buf);
+        if (rc != 0) goto fail_unmap;
+    }
+
+    if (has_tlv && tlv_vars_size > 0) {
+        uint64_t tlv_start = 0, tlv_end = 0;
+        if (tlv_init_size > 0) {
+            tlv_start = tlv_init_vm;
+            tlv_end = tlv_init_vm + tlv_init_size;
+            g_tlv_init_data = (const uint8_t *)(base_addr + (uintptr_t)(tlv_init_vm - min_vm));
+            g_tlv_init_size = (size_t)tlv_init_size;
+        }
+        if (tlv_bss_size > 0) {
+            if (tlv_start == 0 || tlv_bss_vm < tlv_start) tlv_start = tlv_bss_vm;
+            if (tlv_bss_vm + tlv_bss_size > tlv_end) tlv_end = tlv_bss_vm + tlv_bss_size;
+        }
+        g_tlv_total_size = (tlv_end > tlv_start) ? (size_t)(tlv_end - tlv_start) : 16;
+
+        pthread_key_t key;
+        if (pthread_key_create(&key, free) != 0) goto fail_unmap;
+
+        size_t count = (size_t)(tlv_vars_size / sizeof(struct tlv_descriptor));
+        struct tlv_descriptor *descs = (struct tlv_descriptor *)(base_addr + (uintptr_t)(tlv_vars_vm - min_vm));
+        for (size_t i = 0; i < count; i++) {
+            descs[i].thunk = gape_tlv_get_addr;
+            descs[i].key = (unsigned long)key;
+        }
+    }
+
+    for (int i = 0; i < nsegs; i++) {
+        if (segs[i].is_pagezero || segs[i].mapped_size == 0) continue;
+        int prot = 0;
+        if (segs[i].initprot & VM_PROT_READ)    prot |= PROT_READ;
+        if (segs[i].initprot & VM_PROT_WRITE)   prot |= PROT_WRITE;
+        if (segs[i].initprot & VM_PROT_EXECUTE) prot |= PROT_EXEC;
+        if (segs[i].flags & SG_READ_ONLY)       prot &= ~PROT_WRITE;
+        if (mprotect((void *)segs[i].mapped_addr, segs[i].mapped_size, prot) != 0) {
+            goto fail_unmap;
+        }
+        if (prot & PROT_EXEC) {
+            sys_icache_invalidate((void *)segs[i].mapped_addr, segs[i].mapped_size);
+        }
+    }
+
+    size_t envc = 0;
+    if (environ) {
+        while (environ[envc] != NULL) envc++;
+    }
+    size_t ep_len = strlen("executable_path=") + strlen(self_path) + 1;
+    char *ep_str = malloc(ep_len);
+    size_t total_ptrs = (size_t)child_argc + 1 + envc + 1 + 1 + 1;
+    char **vec = malloc(total_ptrs * sizeof(char *));
+    if (!ep_str || !vec) {
+        free(ep_str);
+        free(vec);
+        goto fail_unmap;
+    }
+    memcpy(ep_str, "executable_path=", 16);
+    memcpy(ep_str + 16, self_path, strlen(self_path) + 1);
+
+    size_t idx = 0;
+    for (int i = 0; i < child_argc; i++) vec[idx++] = child_argv[i];
+    vec[idx++] = NULL;
+    for (size_t i = 0; i < envc; i++) vec[idx++] = environ[i];
+    vec[idx++] = NULL;
+    vec[idx++] = ep_str;
+    vec[idx++] = NULL;
+
+    uintptr_t text_base = segs[text_seg_idx].mapped_addr;
+
+    free(cmds);
+    if (mem_to_unmap) munmap(mem_to_unmap, mem_to_unmap_len);
+    if (sfd_to_close >= 0) close(sfd_to_close);
+
+    if (has_lc_main) {
+        typedef int (*main_fn)(int, char **, char **, char **);
+        main_fn entry = (main_fn)(text_base + (uintptr_t)entry_off);
+        int rc = entry(child_argc, vec, vec + child_argc + 1, vec + child_argc + 2 + envc);
+        _exit(rc);
+    }
+#if defined(__x86_64__)
+    if (has_unixthread) {
+        uintptr_t entry = (uintptr_t)((int64_t)unixthread_rip + slide);
+        jump_unixthread_x86_64(entry, child_argc, vec, total_ptrs);
+    }
+#endif
+    _exit(126);
+
+fail_unmap:
+    munmap(base, span);
+fail_cmds:
+    free(cmds);
+    return -1;
+}
+
+static int parse_darwin_entry(const char *hdr, size_t n, struct gape_entry *e) {
+    if (gape_parse_entry_key(hdr, n, TARGET_KEY, e) == 0) return 0;
+#ifdef FALLBACK_KEY
+    if (gape_parse_entry_key(hdr, n, FALLBACK_KEY, e) == 0) return 0;
+#endif
+    return -1;
+}
+
+static int write_payload_to_path(int sfd, uint64_t file_size, const struct gape_entry *e, const uint8_t *decomp_mem, const char *dst_path) {
+    umask(0);
+    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (dfd < 0) return -1;
+
+    int ok = 0;
+    if (decomp_mem) {
+        ok = (write_all(dfd, decomp_mem, (size_t)e->raw) == 0);
+    } else if (e->comp == GAPE_COMP_NONE && e->off + e->len <= file_size) {
+        long pagesz = sysconf(_SC_PAGESIZE);
+        if (pagesz <= 0) pagesz = 16384;
+        uint64_t page_mask = (uint64_t)(pagesz - 1);
+        uint64_t map_off = e->off & ~page_mask;
+        uint64_t delta = e->off - map_off;
+        size_t map_len = (size_t)(delta + e->len);
+        void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, sfd, (off_t)map_off);
+        if (mapped != MAP_FAILED) {
+            ok = (write_all(dfd, (const uint8_t *)mapped + delta, (size_t)e->len) == 0);
+            munmap(mapped, map_len);
+        }
+    }
+    close(dfd);
+    if (!ok) {
+        unlink(dst_path);
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 125;
+
+    /* Assimilate mode: gape-ldr --gape-assimilate <self_path> <dst_path> */
+    if (strcmp(argv[1], "--gape-assimilate") == 0) {
+        if (argc < 4) return 125;
+        int sfd = open(argv[2], O_RDONLY);
+        if (sfd < 0) return 125;
+        struct stat st;
+        char hdr[4096];
+        ssize_t n = pread(sfd, hdr, sizeof(hdr), 0);
+        struct gape_entry e;
+        if (n <= 0 || fstat(sfd, &st) != 0 || parse_darwin_entry(hdr, (size_t)n, &e) != 0) {
+            close(sfd);
+            return 125;
+        }
+        uint8_t *decomp = NULL;
+        if (e.comp == GAPE_COMP_ZSTD) {
+            decomp = decompress_zstd_entry(sfd, (uint64_t)st.st_size, &e);
+            if (decomp == MAP_FAILED) {
+                close(sfd);
+                return 125;
+            }
+        } else if (e.comp != GAPE_COMP_NONE) {
+            close(sfd);
+            return 125;
+        }
+        int rc = write_payload_to_path(sfd, (uint64_t)st.st_size, &e, decomp, argv[3]);
+        if (decomp) munmap(decomp, (size_t)e.raw);
+        close(sfd);
+        return rc == 0 ? 0 : 125;
+    }
+
+    const char *self_path;
+    const char *orig_argv0;
+    const char *cache_dir;
+    int arg_start;
+
+    char default_cache[512];
+    if (strcmp(argv[1], "--gape-run") == 0) {
+        if (argc < 5) return 125;
+        self_path = argv[2];
+        orig_argv0 = argv[3];
+        cache_dir = argv[4];
+        arg_start = 5;
+    } else {
+        /* Direct invocation: gape-ldr <self_path> [args...] */
+        self_path = argv[1];
+        orig_argv0 = argv[1];
+        cache_dir = getenv("GAPE_CACHE_DIR");
+        if (!cache_dir || !cache_dir[0]) {
+            const char *home = getenv("HOME");
+            if (home && home[0] && snprintf(default_cache, sizeof(default_cache), "%s/.cache/gape", home) < (int)sizeof(default_cache)) {
+                cache_dir = default_cache;
+            } else {
+                snprintf(default_cache, sizeof(default_cache), "/tmp/.gape-%u", (unsigned)getuid());
+                cache_dir = default_cache;
+            }
+        }
+        arg_start = 2;
+    }
+
+    int sfd = open(self_path, O_RDONLY);
+    if (sfd < 0) return 125;
+
+    char hdr[4096];
+    ssize_t n = pread(sfd, hdr, sizeof(hdr), 0);
+    if (n <= 0) {
+        close(sfd);
+        return 125;
+    }
+
+    struct gape_entry e;
+    if (parse_darwin_entry(hdr, (size_t)n, &e) != 0) {
+        close(sfd);
+        return 125;
+    }
+
+    int child_argc = 1 + (argc - arg_start);
+    char **child_argv = malloc((size_t)(child_argc + 1) * sizeof(char *));
+    if (!child_argv) {
+        close(sfd);
+        return 125;
+    }
+    child_argv[0] = (char *)orig_argv0;
+    for (int i = 1; i < child_argc; i++) {
+        child_argv[i] = argv[arg_start + i - 1];
+    }
+    child_argv[child_argc] = NULL;
+
+    struct stat st;
+    int has_stat = (fstat(sfd, &st) == 0);
+    uint64_t file_size = has_stat ? (uint64_t)st.st_size : 0;
+
+    uint8_t *decomp = NULL;
+    if (e.comp == GAPE_COMP_NONE && has_stat && e.off + e.len <= file_size) {
+        struct payload_src src = { sfd, e.off, NULL, e.len };
+        exec_macho_in_memory(&src, sfd, NULL, 0, self_path, child_argc, child_argv);
+    } else if (e.comp == GAPE_COMP_ZSTD && has_stat) {
+        decomp = decompress_zstd_entry(sfd, file_size, &e);
+        if (decomp != MAP_FAILED) {
+            struct payload_src src = { -1, 0, decomp, e.raw };
+            exec_macho_in_memory(&src, sfd, decomp, (size_t)e.raw, self_path, child_argc, child_argv);
+        } else {
+            decomp = NULL;
+        }
+    }
+
+    /* Fallback path: cached execv() (used for gzip warm hits, Rosetta 2 cross-arch, non-PIE, ObjC/C++ ctors). */
+    char dst[1024];
+    int dn = snprintf(dst, sizeof(dst), "%s/%s", cache_dir, e.hash);
+    if (dn <= 0 || (size_t)dn >= sizeof(dst)) {
+        if (decomp) munmap(decomp, (size_t)e.raw);
+        close(sfd);
+        return 125;
+    }
+
+    if (access(dst, X_OK) == 0) {
+        if (decomp) munmap(decomp, (size_t)e.raw);
+        close(sfd);
+        execv(dst, child_argv);
+        return 126;
+    }
+
+    if (e.comp == GAPE_COMP_GZIP || !has_stat) {
+        if (decomp) munmap(decomp, (size_t)e.raw);
+        close(sfd);
+        return 125;
+    }
+    if (e.comp == GAPE_COMP_ZSTD && !decomp) {
+        close(sfd);
+        return 125;
+    }
+
+    ensure_dir(cache_dir);
+    char tmp[1024];
+    int tn = snprintf(tmp, sizeof(tmp), "%s/.t.%d", cache_dir, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        if (decomp) munmap(decomp, (size_t)e.raw);
+        close(sfd);
+        return 125;
+    }
+
+    int wrc = write_payload_to_path(sfd, file_size, &e, decomp, tmp);
+    if (decomp) munmap(decomp, (size_t)e.raw);
+    close(sfd);
+
+    if (wrc != 0 || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return 125;
+    }
+
+    execv(dst, child_argv);
+    return 126;
+}
