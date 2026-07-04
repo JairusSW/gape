@@ -1,0 +1,60 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+//go:build linux
+
+package ape
+
+import (
+	"fmt"
+	"os"
+)
+
+const (
+	binfmtRegisterPath = "/proc/sys/fs/binfmt_misc/register"
+	binfmtEntryPath    = "/proc/sys/fs/binfmt_misc/gape"
+	binfmtDefaultPath  = "/usr/local/bin/gape-ldr"
+)
+
+// InstallBinfmt installs the native gape fast-loader at loaderPath (default
+// /usr/local/bin/gape-ldr) and registers it with Linux binfmt_misc for gape's
+// MZqHpF=' polyglot magic, eliminating /bin/sh startup overhead completely.
+// Requires root privileges on Linux.
+func InstallBinfmt(loaderPath string) (string, error) {
+	if loaderPath == "" {
+		loaderPath = binfmtDefaultPath
+	}
+	raw, err := HostLoaderBinary()
+	if err != nil {
+		return "", err
+	}
+	if _, err := writeExecutableAtomically(loaderPath, raw); err != nil {
+		return "", fmt.Errorf("ape: install binfmt loader to %s: %w", loaderPath, err)
+	}
+	// Remove any prior registration cleanly.
+	if _, err := os.Stat(binfmtEntryPath); err == nil {
+		_ = os.WriteFile(binfmtEntryPath, []byte("-1\n"), 0o200)
+	}
+	// Format: :name:type:offset:magic:mask:interpreter:flags
+	// Matches gape's exact 8-byte DOS/BIOS/sh polyglot magic "MZqHpF='".
+	reg := fmt.Sprintf(":gape:M::MZqHpF='::%s:\n", loaderPath)
+	if err := os.WriteFile(binfmtRegisterPath, []byte(reg), 0o200); err != nil {
+		return loaderPath, fmt.Errorf("ape: register binfmt_misc (%s): %w (hint: run with sudo and ensure binfmt_misc is mounted)", binfmtRegisterPath, err)
+	}
+	return loaderPath, nil
+}
+
+// UninstallBinfmt removes the gape binfmt_misc registration on Linux.
+func UninstallBinfmt() error {
+	if _, err := os.Stat(binfmtEntryPath); os.IsNotExist(err) {
+		return nil
+	}
+	if err := os.WriteFile(binfmtEntryPath, []byte("-1\n"), 0o200); err != nil {
+		return fmt.Errorf("ape: unregister binfmt_misc (%s): %w", binfmtEntryPath, err)
+	}
+	return nil
+}
