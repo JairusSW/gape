@@ -1,0 +1,308 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+package builder
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/JairusSW/gape/ape"
+)
+
+func TestBuildAndExecuteFullMatrix(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not found")
+	}
+
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	ch := make(chan string, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ch <- runtime.GOOS + "/" + runtime.GOARCH
+	}()
+	wg.Wait()
+	plat := <-ch
+	if len(os.Args) > 1 && os.Args[1] == "fail" {
+		fmt.Fprintf(os.Stderr, "err-code-42\n")
+		os.Exit(42)
+	}
+	fmt.Printf("plat=%s base=%s args=%v\n", plat, filepath.Base(os.Args[0]), os.Args[1:])
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/gapetest\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(dir, "hello.com")
+	res, err := Build(context.Background(), Options{
+		Dir:    dir,
+		Output: outPath,
+		Env:    []string{"GOWORK=off"},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(res.Manifest.Entries) != 5 {
+		t.Fatalf("expected 5 targets, got %d", len(res.Manifest.Entries))
+	}
+	if _, err := ape.Verify(outPath); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+
+	if runtime.GOOS != "windows" {
+		// 1. Cold run & warm run across available POSIX shells.
+		for _, shell := range []string{"/bin/sh", "/bin/bash", "/bin/zsh"} {
+			if _, err := os.Stat(shell); err != nil {
+				continue
+			}
+			for _, pass := range []string{"cold", "warm"} {
+				cmd := exec.Command(shell, outPath, "alpha", "beta")
+				cmd.Env = env
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("%s (%s) failed: %v\nstderr=%s", shell, pass, err, stderr.String())
+				}
+				if stderr.Len() != 0 {
+					t.Fatalf("%s (%s) emitted stderr: %q", shell, pass, stderr.String())
+				}
+				wantPlat := "plat=" + runtime.GOOS + "/" + runtime.GOARCH
+				if !strings.Contains(stdout.String(), wantPlat) ||
+					!strings.Contains(stdout.String(), "base=hello.com") ||
+					!strings.Contains(stdout.String(), "args=[alpha beta]") {
+					t.Fatalf("%s (%s) unexpected stdout: %q", shell, pass, stdout.String())
+				}
+			}
+		}
+
+		// 2. Non-zero exit code propagation.
+		failCmd := exec.Command("/bin/sh", outPath, "fail")
+		failCmd.Env = env
+		var failStderr bytes.Buffer
+		failCmd.Stderr = &failStderr
+		err := failCmd.Run()
+		var exitErr *exec.ExitError
+		if err == nil || !strings.Contains(failStderr.String(), "err-code-42") {
+			t.Fatalf("expected exit 42 with stderr, got err=%v stderr=%q", err, failStderr.String())
+		}
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 42 {
+			t.Fatalf("exit code = %v, want 42 (%T)", err, exitErr)
+		}
+
+		// 3. --assimilate converts a copy in-place to a native executable runnable via direct execve().
+		copyPath := filepath.Join(t.TempDir(), "assimilated.com")
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		assimCmd := exec.Command("/bin/sh", copyPath, "--assimilate")
+		if out, err := assimCmd.CombinedOutput(); err != nil {
+			t.Fatalf("--assimilate failed: %v\n%s", err, out)
+		}
+		directCmd := exec.Command(copyPath, "direct")
+		out, err := directCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("direct exec after --assimilate failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "args=[direct]") {
+			t.Fatalf("unexpected direct output: %q", out)
+		}
+	}
+
+	// 4. Test macOS Rosetta 2 (darwin/amd64) on Apple Silicon if available.
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		if err := exec.Command("arch", "-x86_64", "true").Run(); err == nil {
+			cmd := exec.Command("arch", "-x86_64", "/bin/sh", outPath, "rosetta")
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Rosetta darwin/amd64 run failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "plat=darwin/amd64") || !strings.Contains(string(out), "args=[rosetta]") {
+				t.Fatalf("unexpected Rosetta output: %q", out)
+			}
+		}
+	}
+
+	// 5. Test Windows PE execution directly under Wine if available!
+	if _, err := exec.LookPath("wine"); err == nil {
+		cmd := exec.Command("wine", outPath, "from-wine")
+		cmd.Env = append(os.Environ(), "WINEDEBUG=-all", "MVK_CONFIG_LOG_LEVEL=0")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("Wine windows/amd64 run failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "plat=windows/amd64") || !strings.Contains(stdout.String(), "args=[from-wine]") {
+			t.Fatalf("unexpected Wine output: %q", stdout.String())
+		}
+	}
+}
+
+func TestResolveTargetsOSAndArchSelectors(t *testing.T) {
+	sel, err := ResolveTargets("windows,darwin,linux,freebsd,netbsd,openbsd,bios", "amd64,arm64", "")
+	if err != nil {
+		t.Fatalf("ResolveTargets all 7 OSes: %v", err)
+	}
+	if !sel.BIOS {
+		t.Fatal("expected BIOS=true")
+	}
+	// 1 windows (amd64) + 5 unix OSes * 2 arches = 11 targets
+	if len(sel.Targets) != 11 {
+		t.Fatalf("targets = %d (%v), want 11", len(sel.Targets), sel.Targets)
+	}
+
+	selAll, err := ResolveTargets("all", "amd64", "")
+	if err != nil {
+		t.Fatalf("ResolveTargets all amd64: %v", err)
+	}
+	if !selAll.BIOS || len(selAll.Targets) != 6 {
+		t.Fatalf("all/amd64 = %+v, want BIOS + 6 targets", selAll)
+	}
+
+	selMinimal, err := ResolveTargets("linux,darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("ResolveTargets linux,darwin arm64: %v", err)
+	}
+	if selMinimal.BIOS || len(selMinimal.Targets) != 2 {
+		t.Fatalf("linux,darwin/arm64 = %+v", selMinimal)
+	}
+
+	if _, err := ResolveTargets("linux", "amd64", "linux/amd64"); err == nil {
+		t.Fatal("expected error combining --targets with --os/--arch")
+	}
+	if _, err := ResolveTargets("plan9", "amd64", ""); err == nil {
+		t.Fatal("expected error for unsupported OS")
+	}
+}
+
+func TestUncompressedFastLoaderColdAndWarm(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not found")
+	}
+	dir := t.TempDir()
+	src := `package main
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.GOARCH, filepath.Base(os.Args[0]), os.Args[1:]) }
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/fasttest\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "fast.com")
+	if _, err := Build(context.Background(), Options{
+		Dir:         dir,
+		Output:      outPath,
+		Env:         []string{"GOWORK=off"},
+		PackOptions: ape.Options{Compression: ape.CompressionNone},
+	}); err != nil {
+		t.Fatalf("Build uncompressed APE: %v", err)
+	}
+	if _, err := ape.Verify(outPath); err != nil {
+		t.Fatalf("Verify uncompressed APE: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		// 1. Virgin empty cache dir (bootstraps .gape-ldr-1 and execs).
+		cacheDir := filepath.Join(t.TempDir(), "fresh-cache")
+		env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		for _, pass := range []string{"virgin-cold", "warm"} {
+			cmd := exec.Command("/bin/sh", outPath, "hello")
+			cmd.Env = env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("%s failed: %v\nstderr=%s", pass, err, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("%s stderr=%q", pass, stderr.String())
+			}
+			want := "fast=" + runtime.GOOS + "/" + runtime.GOARCH
+			if !strings.Contains(stdout.String(), want) || !strings.Contains(stdout.String(), "base=fast.com") || !strings.Contains(stdout.String(), "args=[hello]") {
+				t.Fatalf("%s unexpected output: %q", pass, stdout.String())
+			}
+		}
+
+		// Verify Linux auto-installed the shared 1.8 KiB memfd loader; on macOS,
+		// install the optional universal loader and verify zero-fork cold + Rosetta paths.
+		if runtime.GOOS == "linux" {
+			if _, err := os.Stat(filepath.Join(cacheDir, ".gape-ldr-"+ape.LoaderVersion)); err != nil {
+				t.Fatalf("expected Linux auto-bootstrapped loader in cacheDir: %v", err)
+			}
+		} else {
+			if _, err := ape.InstallHostLoader(cacheDir); err != nil {
+				t.Fatalf("InstallHostLoader: %v", err)
+			}
+		}
+
+		// 2. Cold unseen binary with loader already installed (zero-fork shell path!).
+		// Remove cached payload while keeping .gape-ldr-1.
+		entries, _ := os.ReadDir(cacheDir)
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".gape-ldr-") {
+				_ = os.RemoveAll(filepath.Join(cacheDir, e.Name()))
+			}
+		}
+		cmd := exec.Command("/bin/sh", outPath, "cold-with-ldr")
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "args=[cold-with-ldr]") || !strings.Contains(string(out), "base=fast.com") {
+			t.Fatalf("cold-with-ldr failed: err=%v out=%q", err, out)
+		}
+
+		// 3. Rosetta 2 using the SAME universal .gape-ldr-1 in cacheDir!
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+			if err := exec.Command("arch", "-x86_64", "true").Run(); err == nil {
+				rcmd := exec.Command("arch", "-x86_64", "/bin/sh", outPath, "rosetta-ldr")
+				rcmd.Env = env
+				rout, rerr := rcmd.CombinedOutput()
+				if rerr != nil || !strings.Contains(string(rout), "fast=darwin/amd64") || !strings.Contains(string(rout), "args=[rosetta-ldr]") {
+					t.Fatalf("Rosetta universal loader failed: err=%v out=%q", rerr, rout)
+				}
+			}
+		}
+	}
+}
