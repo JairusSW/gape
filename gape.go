@@ -1,0 +1,475 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+// Package gape compiles Go and TinyGo programs into Actually Portable
+// Executables (APE) that run natively across Windows, macOS, Linux, FreeBSD,
+// NetBSD, OpenBSD, and IBM PC BIOS from a single .com file.
+//
+// For most use cases, a single call to [Build] is all you need:
+//
+//	res, err := gape.Build(ctx, "./cmd/myapp", "myapp.com")
+//
+// Bundled assets stored inside the APE's PKZIP overlay can be read at runtime
+// from any platform using the zero-dependency [github.com/JairusSW/gape/zipfs]
+// package (or [OpenZip]):
+//
+//	zfs, err := zipfs.Open()
+//	if err != nil {
+//		return err
+//	}
+//	defer zfs.Close()
+//	data, err := fs.ReadFile(zfs, "assets/hello.txt")
+//
+// Lower-level packing, multi-target build hooks, and ZIP mounting remain
+// available directly in the [github.com/JairusSW/gape/ape],
+// [github.com/JairusSW/gape/builder], and [github.com/JairusSW/gape/zipfs]
+// subpackages.
+package gape
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/gape/builder"
+	"github.com/JairusSW/gape/zipfs"
+)
+
+// FormatVersion identifies the gape APE container format.
+const FormatVersion = ape.FormatVersion
+
+// Core type aliases re-exported so callers only need to import "github.com/JairusSW/gape".
+type (
+	Target        = ape.Target
+	Payload       = ape.Payload
+	Asset         = ape.Asset
+	Manifest      = ape.Manifest
+	ManifestEntry = ape.ManifestEntry
+	Compression   = ape.Compression
+	Result        = builder.Result
+	ZipFS         = zipfs.FS
+)
+
+// Payload compression modes for Unix targets.
+const (
+	// Zstd compresses Unix payloads with Zstd + cross-OS same-arch delta
+	// deduplication, decompressed directly into RAM by gape's native loaders (default).
+	Zstd Compression = ape.CompressionZstd
+	// Gzip compresses Unix payloads with portable gzip.
+	Gzip Compression = ape.CompressionGzip
+	// None stores raw uncompressed payloads for zero-copy demand-paged execution.
+	None Compression = ape.CompressionNone
+)
+
+// DefaultTargets returns the standard 5-platform matrix:
+// windows/amd64, linux/amd64, linux/arm64, darwin/amd64, darwin/arm64.
+func DefaultTargets() []Target {
+	return builder.DefaultTargets()
+}
+
+// ParseTarget parses an "os/arch" string (for example "linux/arm64").
+func ParseTarget(s string) (Target, error) {
+	return ape.ParseTarget(s)
+}
+
+// BuildOption customizes [Build].
+type BuildOption func(*buildConfig) error
+
+type buildConfig struct {
+	opts        builder.Options
+	osSpec      string
+	archSpec    string
+	targetsSpec string
+	explicitSet bool
+}
+
+// Build compiles pkg (default ".") for the selected platforms in parallel and
+// writes a single APE executable to output (default "<package>.com").
+func Build(ctx context.Context, pkg, output string, opts ...BuildOption) (*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := buildConfig{
+		opts: builder.Options{
+			Output: output,
+		},
+	}
+	if pkg != "" {
+		cfg.opts.Packages = []string{pkg}
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(&cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	if cfg.explicitSet && (cfg.osSpec != "" || cfg.archSpec != "" || cfg.targetsSpec != "") {
+		return nil, fmt.Errorf("gape: cannot combine WithTargetList with WithOS, WithArch, or WithTargets")
+	}
+	if !cfg.explicitSet {
+		sel, err := builder.ResolveTargets(cfg.osSpec, cfg.archSpec, cfg.targetsSpec)
+		if err != nil {
+			return nil, err
+		}
+		cfg.opts.Targets = sel.Targets
+		if sel.BIOS {
+			cfg.opts.PackOptions.BIOS = true
+		}
+	}
+
+	return builder.Build(ctx, cfg.opts)
+}
+
+// WithDir sets the working directory for compilation.
+func WithDir(dir string) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.Dir = dir
+		return nil
+	}
+}
+
+// WithOS selects target operating systems (comma-separated: windows, darwin,
+// linux, freebsd, netbsd, openbsd, bios; or presets: default, unix, all).
+func WithOS(spec string) BuildOption {
+	return func(c *buildConfig) error {
+		c.osSpec = spec
+		return nil
+	}
+}
+
+// WithArch selects target CPU architectures (comma-separated: amd64, arm64,
+// riscv64, 386; or presets: default, all).
+func WithArch(spec string) BuildOption {
+	return func(c *buildConfig) error {
+		c.archSpec = spec
+		return nil
+	}
+}
+
+// WithTargets selects explicit comma-separated os/arch pairs (or presets:
+// default, unix, all). Mutually exclusive with [WithOS] and [WithArch].
+func WithTargets(spec string) BuildOption {
+	return func(c *buildConfig) error {
+		c.targetsSpec = spec
+		return nil
+	}
+}
+
+// WithTargetList sets an explicit slice of [Target] values.
+func WithTargetList(targets ...Target) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.Targets = append([]Target(nil), targets...)
+		c.explicitSet = true
+		return nil
+	}
+}
+
+// WithBIOS embeds a bootable 16-bit x86 Master Boot Record (sector 0, 0x55AA).
+func WithBIOS() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.BIOS = true
+		return nil
+	}
+}
+
+// WithBIOSCode embeds custom 16-bit x86 real-mode boot code (implies [WithBIOS]).
+func WithBIOSCode(code []byte) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.BIOS = true
+		c.opts.PackOptions.BIOSCode = append([]byte(nil), code...)
+		return nil
+	}
+}
+
+// WithBIOSMessage sets the message displayed by the built-in BIOS boot stub (implies [WithBIOS]).
+func WithBIOSMessage(msg string) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.BIOS = true
+		c.opts.PackOptions.BIOSMessage = msg
+		return nil
+	}
+}
+
+// WithTinyGo compiles targets with TinyGo instead of the standard Go toolchain.
+func WithTinyGo() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.TinyGo = true
+		return nil
+	}
+}
+
+// WithCompression sets the Unix payload compression mode ([Zstd], [Gzip], or [None]).
+func WithCompression(comp Compression) BuildOption {
+	return func(c *buildConfig) error {
+		parsed, err := ape.ParseCompression(string(comp))
+		if err != nil {
+			return err
+		}
+		c.opts.PackOptions.Compression = parsed
+		return nil
+	}
+}
+
+// WithNoLoader disables embedding native fast-loaders (uses portable POSIX shell extraction).
+func WithNoLoader() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.NoLoader = true
+		return nil
+	}
+}
+
+// WithNoControlFlags disables --assimilate and --gape-info so all arguments are
+// forwarded verbatim to the compiled Go binary.
+func WithNoControlFlags() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.NoControlFlags = true
+		return nil
+	}
+}
+
+// WithKeepSymbols disables automatic debug/symbol stripping (-s -w / -no-debug).
+func WithKeepSymbols() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.KeepSymbols = true
+		return nil
+	}
+}
+
+// WithGoFlags forwards extra flags to `go build` or `tinygo build`.
+func WithGoFlags(flags ...string) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.GoFlags = append(c.opts.GoFlags, flags...)
+		return nil
+	}
+}
+
+// WithEnv adds "KEY=VALUE" environment overrides for every target build.
+func WithEnv(kv ...string) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.Env = append(c.opts.Env, kv...)
+		return nil
+	}
+}
+
+// WithAsset bundles an in-memory file into the APE's PKZIP archive at zipPath,
+// readable at runtime via [OpenZip].
+func WithAsset(zipPath string, data []byte) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.ExtraAssets = append(c.opts.PackOptions.ExtraAssets, Asset{
+			Path: zipPath,
+			Data: append([]byte(nil), data...),
+		})
+		return nil
+	}
+}
+
+// WithAssetFile reads diskPath and bundles it into the APE's PKZIP archive at zipPath.
+func WithAssetFile(zipPath, diskPath string) BuildOption {
+	return func(c *buildConfig) error {
+		data, err := os.ReadFile(diskPath)
+		if err != nil {
+			return fmt.Errorf("gape: read asset %q: %w", diskPath, err)
+		}
+		c.opts.PackOptions.ExtraAssets = append(c.opts.PackOptions.ExtraAssets, Asset{
+			Path: zipPath,
+			Data: data,
+		})
+		return nil
+	}
+}
+
+// WithMetadata attaches a key-value entry to .gape/manifest.json.
+func WithMetadata(key, value string) BuildOption {
+	return func(c *buildConfig) error {
+		if c.opts.PackOptions.Metadata == nil {
+			c.opts.PackOptions.Metadata = map[string]string{}
+		}
+		c.opts.PackOptions.Metadata[key] = value
+		return nil
+	}
+}
+
+// WithJobs bounds the number of parallel target compilations.
+func WithJobs(n int) BuildOption {
+	return func(c *buildConfig) error {
+		if n < 1 {
+			return fmt.Errorf("gape: jobs must be >= 1, got %d", n)
+		}
+		c.opts.Concurrency = n
+		return nil
+	}
+}
+
+// WithVerbose enables verbose compiler output written to w (or os.Stderr if nil).
+func WithVerbose(w io.Writer) BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.Verbose = true
+		c.opts.Stderr = w
+		return nil
+	}
+}
+
+// PackOption customizes [Pack] and [PackFile].
+type PackOption func(*ape.Options) error
+
+// Pack assembles pre-built platform executables into a single APE binary in memory.
+func Pack(payloads []Payload, opts ...PackOption) ([]byte, *Manifest, error) {
+	var po ape.Options
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(&po); err != nil {
+			return nil, nil, err
+		}
+	}
+	return ape.Pack(payloads, po)
+}
+
+// PackFile assembles pre-built platform executables into an APE file atomically (mode 0755).
+func PackFile(output string, payloads []Payload, opts ...PackOption) (*Manifest, error) {
+	var po ape.Options
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(&po); err != nil {
+			return nil, err
+		}
+	}
+	return ape.PackToFile(output, payloads, po)
+}
+
+// PackCompression sets the Unix payload compression mode ([Zstd], [Gzip], or [None]).
+func PackCompression(comp Compression) PackOption {
+	return func(o *ape.Options) error {
+		parsed, err := ape.ParseCompression(string(comp))
+		if err != nil {
+			return err
+		}
+		o.Compression = parsed
+		return nil
+	}
+}
+
+// PackBIOS enables the 16-bit x86 BIOS Master Boot Record.
+func PackBIOS() PackOption {
+	return func(o *ape.Options) error {
+		o.BIOS = true
+		return nil
+	}
+}
+
+// PackBIOSCode embeds custom 16-bit x86 real-mode boot code (implies [PackBIOS]).
+func PackBIOSCode(code []byte) PackOption {
+	return func(o *ape.Options) error {
+		o.BIOS = true
+		o.BIOSCode = append([]byte(nil), code...)
+		return nil
+	}
+}
+
+// PackBIOSMessage sets the message printed by the built-in BIOS boot stub (implies [PackBIOS]).
+func PackBIOSMessage(msg string) PackOption {
+	return func(o *ape.Options) error {
+		o.BIOS = true
+		o.BIOSMessage = msg
+		return nil
+	}
+}
+
+// PackNoLoader disables embedding native fast-loaders.
+func PackNoLoader() PackOption {
+	return func(o *ape.Options) error {
+		o.NoLoader = true
+		return nil
+	}
+}
+
+// PackNoControlFlags disables --assimilate and --gape-info.
+func PackNoControlFlags() PackOption {
+	return func(o *ape.Options) error {
+		o.NoControlFlags = true
+		return nil
+	}
+}
+
+// PackAsset bundles an extra file into the APE's PKZIP overlay.
+func PackAsset(zipPath string, data []byte) PackOption {
+	return func(o *ape.Options) error {
+		o.ExtraAssets = append(o.ExtraAssets, Asset{
+			Path: zipPath,
+			Data: append([]byte(nil), data...),
+		})
+		return nil
+	}
+}
+
+// PackMetadata attaches a key-value entry to .gape/manifest.json.
+func PackMetadata(key, value string) PackOption {
+	return func(o *ape.Options) error {
+		if o.Metadata == nil {
+			o.Metadata = map[string]string{}
+		}
+		o.Metadata[key] = value
+		return nil
+	}
+}
+
+// Inspect reads the embedded [Manifest] from an APE file.
+func Inspect(path string) (*Manifest, error) {
+	return ape.Inspect(path)
+}
+
+// Verify validates the PE headers, BIOS MBR (if present), PKZIP integrity,
+// byte offsets, and SHA-256 digests of every payload in path.
+func Verify(path string) (*Manifest, error) {
+	return ape.Verify(path)
+}
+
+// Extract extracts the native executable for target (for example "linux/arm64"
+// or "windows/amd64") from an APE file.
+func Extract(path, target string) ([]byte, error) {
+	t, err := ape.ParseTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	return ape.Extract(path, t)
+}
+
+// OpenZip mounts the currently running APE executable's embedded PKZIP archive
+// as a read-only [fs.FS] (Cosmopolitan /zip parity). Call Close when finished.
+func OpenZip() (*ZipFS, error) {
+	return zipfs.Open()
+}
+
+// OpenZipFile mounts any APE (or ZIP) file path as a read-only [fs.FS].
+func OpenZipFile(path string) (*ZipFS, error) {
+	return zipfs.OpenPath(path)
+}
+
+// InstallLoader pre-installs the shared native fast-loader for the current host
+// into cacheDir (or the default gape cache directory if empty).
+func InstallLoader(cacheDir string) (string, error) {
+	return ape.InstallHostLoader(cacheDir)
+}
+
+// InstallBinfmt registers gape's native fast-loader with Linux binfmt_misc
+// (requires root on Linux), eliminating /bin/sh startup overhead completely.
+func InstallBinfmt(loaderPath string) (string, error) {
+	return ape.InstallBinfmt(loaderPath)
+}
+
+// UninstallBinfmt removes the gape binfmt_misc registration on Linux.
+func UninstallBinfmt() error {
+	return ape.UninstallBinfmt()
+}
