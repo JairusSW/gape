@@ -1,0 +1,700 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 gape authors and contributors
+
+// Command gape compiles Go and TinyGo programs into Actually Portable Executables (APE).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+
+	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/gape/builder"
+)
+
+const defaultVersion = "0.2.0"
+
+func gapeVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return defaultVersion
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "gape: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		printUsage(os.Stderr)
+		return errors.New("missing subcommand")
+	}
+	switch args[0] {
+	case "build":
+		return runBuild(args[1:])
+	case "pack":
+		return runPack(args[1:])
+	case "inspect":
+		return runInspect(args[1:])
+	case "verify":
+		return runVerify(args[1:])
+	case "extract":
+		return runExtract(args[1:])
+	case "install-loader":
+		return runInstallLoader(args[1:])
+	case "install-binfmt":
+		return runInstallBinfmt(args[1:])
+	case "uninstall-binfmt":
+		return runUninstallBinfmt(args[1:])
+	case "version", "-v", "--version":
+		fmt.Printf("gape %s (%s)\n", gapeVersion(), ape.FormatVersion)
+		return nil
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
+		return nil
+	default:
+		printUsage(os.Stderr)
+		return fmt.Errorf("unknown subcommand %q", args[0])
+	}
+}
+
+func printUsage(w *os.File) {
+	fmt.Fprintf(w, `gape %s — Actually Portable Executables (APE) for Go
+
+Usage:
+  gape build [flags] [packages]     Compile Go/TinyGo packages into a single APE (.com) binary
+  gape pack  [flags]                Pack pre-built platform binaries into a single APE binary
+  gape inspect [--json] <file>      Display targets, sizes, and metadata of an APE binary
+  gape verify <file>                Verify PE headers, PKZIP integrity, offsets, and SHA-256 digests
+  gape extract <file> <os/arch>     Extract one native platform binary from an APE file
+  gape install-loader [dir]         Install shared native fast-loader for zero-fork cold starts
+  gape install-binfmt [path]        Register gape native loader with Linux binfmt_misc (zero /bin/sh overhead)
+  gape uninstall-binfmt             Unregister gape from Linux binfmt_misc
+  gape version                      Show gape version
+
+Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trimpath are forwarded):
+  -o <file>                         Output APE path (default: <package>.com)
+  --os <list>                       Comma-separated OSes: windows,darwin,linux,freebsd,netbsd,openbsd,bios
+                                    (or presets: default, unix, all)
+  --arch <list>                     Comma-separated arches: amd64,arm64,riscv64,386
+                                    (or presets: default, all)
+  --targets <list>                  Explicit comma-separated os/arch targets (mutually exclusive with --os/--arch)
+  --bios                            Include a bootable 16-bit x86 BIOS Master Boot Record (sector 0, 0x55AA)
+  --bios-code <file>                Custom 16-bit x86 real-mode BIOS boot payload (implies --bios)
+  --tinygo                          Use TinyGo instead of standard Go
+  --compress <mode>                 Payload compression: zstd (default, with cross-OS delta), gzip, or none
+  --asset <[zip=]file>              Bundle an extra file into the PKZIP overlay (repeatable; readable via zipfs)
+  --metadata <k=v>                  Attach metadata key=value to .gape/manifest.json (repeatable)
+  --no-loader                       Do not embed native fast-loader (uses portable POSIX shell extraction)
+  --keep-symbols                    Do not automatically strip debug symbols (-s -w / -no-debug)
+  --no-control-flags                Disable --assimilate and --gape-info runtime flags
+  -j, --jobs <n>                    Parallel target builds (default: auto)
+  -v                                Verbose build output
+`, gapeVersion())
+}
+
+func runBuild(args []string) error {
+	var (
+		output         string
+		osSpec         string
+		archSpec       string
+		targetsSpec    string
+		compressSpec   string
+		biosFlag       bool
+		biosCodePath   string
+		tinygo         bool
+		keepSymbols    bool
+		noControlFlags bool
+		noLoader       bool
+		verbose        bool
+		jobs           int
+		goFlags        []string
+		pkgs           []string
+		assets         []ape.Asset
+		metadata       map[string]string
+	)
+
+	// Flags that take a separate argument in `go build` / `tinygo build`.
+	valueGoFlags := map[string]bool{
+		"-tags": true, "-ldflags": true, "-gcflags": true, "-asmflags": true,
+		"-mod": true, "-modfile": true, "-overlay": true, "-p": true,
+		"-pkgdir": true, "-compiler": true, "-gccgoflags": true, "-installsuffix": true,
+		"-buildmode": true, "-buildvcs": true, "-pgo": true, "-covermode": true,
+		"-coverpkg": true, "-opt": true, "-gc": true, "-scheduler": true,
+		"-target": true, "-stack-size": true, "-llvm-features": true,
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pkgs = append(pkgs, args[i+1:]...)
+			break
+		}
+		switch {
+		case arg == "-h" || arg == "--help":
+			printUsage(os.Stdout)
+			return nil
+		case arg == "-o" || arg == "--output":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			output = args[i]
+		case strings.HasPrefix(arg, "-o="):
+			output = strings.TrimPrefix(arg, "-o=")
+		case strings.HasPrefix(arg, "--output="):
+			output = strings.TrimPrefix(arg, "--output=")
+		case arg == "--os" || arg == "-os":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			osSpec = args[i]
+		case strings.HasPrefix(arg, "--os="):
+			osSpec = strings.TrimPrefix(arg, "--os=")
+		case strings.HasPrefix(arg, "-os="):
+			osSpec = strings.TrimPrefix(arg, "-os=")
+		case arg == "--arch" || arg == "-arch":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			archSpec = args[i]
+		case strings.HasPrefix(arg, "--arch="):
+			archSpec = strings.TrimPrefix(arg, "--arch=")
+		case strings.HasPrefix(arg, "-arch="):
+			archSpec = strings.TrimPrefix(arg, "-arch=")
+		case arg == "--bios":
+			biosFlag = true
+		case arg == "--bios-code":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires a file path", arg)
+			}
+			i++
+			biosCodePath = args[i]
+			biosFlag = true
+		case strings.HasPrefix(arg, "--bios-code="):
+			biosCodePath = strings.TrimPrefix(arg, "--bios-code=")
+			biosFlag = true
+		case arg == "--targets" || arg == "-targets":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			targetsSpec = args[i]
+		case strings.HasPrefix(arg, "--targets="):
+			targetsSpec = strings.TrimPrefix(arg, "--targets=")
+		case strings.HasPrefix(arg, "-targets="):
+			targetsSpec = strings.TrimPrefix(arg, "-targets=")
+		case arg == "--compress" || arg == "-compress":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			compressSpec = args[i]
+		case strings.HasPrefix(arg, "--compress="):
+			compressSpec = strings.TrimPrefix(arg, "--compress=")
+		case arg == "--tinygo" || arg == "-tinygo":
+			tinygo = true
+		case arg == "--keep-symbols":
+			keepSymbols = true
+		case arg == "--no-control-flags":
+			noControlFlags = true
+		case arg == "--no-loader":
+			noLoader = true
+		case arg == "--asset":
+			if i+1 >= len(args) {
+				return errors.New("--asset requires [zip-path=]file-path")
+			}
+			i++
+			a, err := loadAssetArg(args[i])
+			if err != nil {
+				return err
+			}
+			assets = append(assets, a)
+		case strings.HasPrefix(arg, "--asset="):
+			a, err := loadAssetArg(strings.TrimPrefix(arg, "--asset="))
+			if err != nil {
+				return err
+			}
+			assets = append(assets, a)
+		case arg == "--metadata":
+			if i+1 >= len(args) {
+				return errors.New("--metadata requires key=value")
+			}
+			i++
+			k, v, err := parseMetadataArg(args[i])
+			if err != nil {
+				return err
+			}
+			if metadata == nil {
+				metadata = map[string]string{}
+			}
+			metadata[k] = v
+		case strings.HasPrefix(arg, "--metadata="):
+			k, v, err := parseMetadataArg(strings.TrimPrefix(arg, "--metadata="))
+			if err != nil {
+				return err
+			}
+			if metadata == nil {
+				metadata = map[string]string{}
+			}
+			metadata[k] = v
+		case arg == "-v" || arg == "--verbose":
+			verbose = true
+		case arg == "-j" || arg == "--jobs":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 1 {
+				return fmt.Errorf("invalid jobs count %q", args[i])
+			}
+			jobs = n
+		case strings.HasPrefix(arg, "--jobs="):
+			n, err := strconv.Atoi(strings.TrimPrefix(arg, "--jobs="))
+			if err != nil || n < 1 {
+				return fmt.Errorf("invalid jobs count %q", arg)
+			}
+			jobs = n
+		case strings.HasPrefix(arg, "-"):
+			goFlags = append(goFlags, arg)
+			if valueGoFlags[arg] && !strings.Contains(arg, "=") {
+				if i+1 >= len(args) {
+					return fmt.Errorf("%s requires an argument", arg)
+				}
+				i++
+				goFlags = append(goFlags, args[i])
+			}
+		default:
+			pkgs = append(pkgs, arg)
+		}
+	}
+
+	sel, err := builder.ResolveTargets(osSpec, archSpec, targetsSpec)
+	if err != nil {
+		return err
+	}
+	if biosFlag {
+		sel.BIOS = true
+	}
+	var biosCode []byte
+	if biosCodePath != "" {
+		biosCode, err = os.ReadFile(biosCodePath)
+		if err != nil {
+			return fmt.Errorf("read --bios-code: %w", err)
+		}
+	}
+	comp, err := ape.ParseCompression(compressSpec)
+	if err != nil {
+		return err
+	}
+
+	res, err := builder.Build(context.Background(), builder.Options{
+		Packages:    pkgs,
+		Output:      output,
+		Targets:     sel.Targets,
+		TinyGo:      tinygo,
+		GoFlags:     goFlags,
+		KeepSymbols: keepSymbols,
+		Verbose:     verbose,
+		Concurrency: jobs,
+		PackOptions: ape.Options{
+			Compression:    comp,
+			NoControlFlags: noControlFlags,
+			NoLoader:       noLoader,
+			BIOS:           sel.BIOS,
+			BIOSCode:       biosCode,
+			ExtraAssets:    assets,
+			Metadata:       metadata,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if verbose {
+		fmt.Fprintf(os.Stderr, "gape: built %s (%s, %d targets)\n", res.Output, humanBytes(res.Size), len(res.Manifest.Entries))
+	}
+	return nil
+}
+
+func runPack(args []string) error {
+	var (
+		output         string
+		compressSpec   string
+		noControlFlags bool
+		noLoader       bool
+		biosFlag       bool
+		biosCode       []byte
+		payloads       []ape.Payload
+		assets         []ape.Asset
+		metadata       map[string]string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-o" || arg == "--output":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			output = args[i]
+		case strings.HasPrefix(arg, "-o="):
+			output = strings.TrimPrefix(arg, "-o=")
+		case strings.HasPrefix(arg, "--output="):
+			output = strings.TrimPrefix(arg, "--output=")
+		case arg == "--compress":
+			if i+1 >= len(args) {
+				return errors.New("--compress requires an argument")
+			}
+			i++
+			compressSpec = args[i]
+		case strings.HasPrefix(arg, "--compress="):
+			compressSpec = strings.TrimPrefix(arg, "--compress=")
+		case arg == "--no-control-flags":
+			noControlFlags = true
+		case arg == "--no-loader":
+			noLoader = true
+		case arg == "--asset":
+			if i+1 >= len(args) {
+				return errors.New("--asset requires [zip-path=]file-path")
+			}
+			i++
+			a, err := loadAssetArg(args[i])
+			if err != nil {
+				return err
+			}
+			assets = append(assets, a)
+		case strings.HasPrefix(arg, "--asset="):
+			a, err := loadAssetArg(strings.TrimPrefix(arg, "--asset="))
+			if err != nil {
+				return err
+			}
+			assets = append(assets, a)
+		case arg == "--metadata":
+			if i+1 >= len(args) {
+				return errors.New("--metadata requires key=value")
+			}
+			i++
+			k, v, err := parseMetadataArg(args[i])
+			if err != nil {
+				return err
+			}
+			if metadata == nil {
+				metadata = map[string]string{}
+			}
+			metadata[k] = v
+		case strings.HasPrefix(arg, "--metadata="):
+			k, v, err := parseMetadataArg(strings.TrimPrefix(arg, "--metadata="))
+			if err != nil {
+				return err
+			}
+			if metadata == nil {
+				metadata = map[string]string{}
+			}
+			metadata[k] = v
+		case arg == "--bios":
+			biosFlag = true
+		case arg == "--bios-code":
+			if i+1 >= len(args) {
+				return errors.New("--bios-code requires a file path")
+			}
+			i++
+			data, err := os.ReadFile(args[i])
+			if err != nil {
+				return err
+			}
+			biosCode = data
+			biosFlag = true
+		case arg == "--target" || arg == "-t":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires os/arch=path", arg)
+			}
+			i++
+			p, err := loadTargetArg(args[i])
+			if err != nil {
+				return err
+			}
+			payloads = append(payloads, p)
+		case strings.HasPrefix(arg, "--target="):
+			p, err := loadTargetArg(strings.TrimPrefix(arg, "--target="))
+			if err != nil {
+				return err
+			}
+			payloads = append(payloads, p)
+		case strings.HasPrefix(arg, "--") && strings.Contains(arg[2:], "-"):
+			// Convenience shorthand: --linux-amd64 ./bin/foo
+			spec := strings.Replace(arg[2:], "-", "/", 1)
+			t, err := ape.ParseTarget(spec)
+			if err != nil {
+				return fmt.Errorf("unknown flag %q", arg)
+			}
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires a binary path", arg)
+			}
+			i++
+			data, err := os.ReadFile(args[i])
+			if err != nil {
+				return err
+			}
+			payloads = append(payloads, ape.Payload{OS: t.OS, Arch: t.Arch, Data: data})
+		default:
+			return fmt.Errorf("unexpected argument %q (use --target os/arch=path)", arg)
+		}
+	}
+	if output == "" {
+		return errors.New("pack requires -o <output>")
+	}
+	comp, err := ape.ParseCompression(compressSpec)
+	if err != nil {
+		return err
+	}
+	manifest, err := ape.PackToFile(output, payloads, ape.Options{
+		Compression:    comp,
+		NoControlFlags: noControlFlags,
+		NoLoader:       noLoader,
+		BIOS:           biosFlag,
+		BIOSCode:       biosCode,
+		ExtraAssets:    assets,
+		Metadata:       metadata,
+	})
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(output)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s (%s, %d targets)\n", output, humanBytes(info.Size()), len(manifest.Entries))
+	return nil
+}
+
+func loadAssetArg(spec string) (ape.Asset, error) {
+	zipPath, diskPath, ok := strings.Cut(spec, "=")
+	if !ok {
+		diskPath = spec
+		zipPath = filepath.Base(spec)
+	}
+	if diskPath == "" {
+		return ape.Asset{}, fmt.Errorf("invalid --asset %q: missing file path", spec)
+	}
+	data, err := os.ReadFile(diskPath)
+	if err != nil {
+		return ape.Asset{}, fmt.Errorf("read --asset %q: %w", diskPath, err)
+	}
+	return ape.Asset{Path: zipPath, Data: data}, nil
+}
+
+func parseMetadataArg(spec string) (string, string, error) {
+	k, v, ok := strings.Cut(spec, "=")
+	if !ok || strings.TrimSpace(k) == "" {
+		return "", "", fmt.Errorf("invalid --metadata %q: want key=value", spec)
+	}
+	return strings.TrimSpace(k), v, nil
+}
+
+func loadTargetArg(spec string) (ape.Payload, error) {
+	targetStr, binPath, ok := strings.Cut(spec, "=")
+	if !ok || binPath == "" {
+		return ape.Payload{}, fmt.Errorf("invalid --target %q: want os/arch=path", spec)
+	}
+	t, err := ape.ParseTarget(targetStr)
+	if err != nil {
+		return ape.Payload{}, err
+	}
+	data, err := os.ReadFile(binPath)
+	if err != nil {
+		return ape.Payload{}, err
+	}
+	return ape.Payload{OS: t.OS, Arch: t.Arch, Data: data}, nil
+}
+
+func runInspect(args []string) error {
+	asJSON := false
+	var path string
+	for _, arg := range args {
+		if arg == "--json" {
+			asJSON = true
+			continue
+		}
+		if path != "" {
+			return errors.New("inspect accepts one file path")
+		}
+		path = arg
+	}
+	if path == "" {
+		return errors.New("inspect requires a file path")
+	}
+	manifest, err := ape.Inspect(path)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(manifest)
+	}
+	info, _ := os.Stat(path)
+	totalSize := int64(0)
+	if info != nil {
+		totalSize = info.Size()
+	}
+	fmt.Printf("File:          %s (%s)\n", path, humanBytes(totalSize))
+	fmt.Printf("Format:        %s\n", manifest.Format)
+	fmt.Printf("Windows PE:    %v", manifest.HasWindowsPE)
+	if manifest.HasWindowsPE {
+		fmt.Printf(" (e_lfanew=%#x, size=%s)", manifest.PEOffset, humanBytes(manifest.PESize))
+	}
+	fmt.Println()
+	if manifest.HasBIOS {
+		fmt.Println("BIOS MBR:      true (sector 0, 0x55AA)")
+	}
+	fmt.Printf("Compression:   %s\n", manifest.Compression)
+	fmt.Printf("Control Flags: %v\n", manifest.ControlFlags)
+	if len(manifest.Metadata) > 0 {
+		fmt.Println("Metadata:")
+		for k, v := range manifest.Metadata {
+			fmt.Printf("  %s=%s\n", k, v)
+		}
+	}
+	fmt.Println("Targets:")
+	for _, e := range manifest.Entries {
+		delta := ""
+		if e.DictSize > 0 {
+			if e.DictCompressed {
+				delta = " [delta:zstd]"
+			} else {
+				delta = " [delta:pe]"
+			}
+		}
+		fmt.Printf("  %-15s %-4s  comp=%-4s  offset=%-10d  stored=%-10s  raw=%-10s  sha256=%s%s\n",
+			e.OS+"/"+e.Arch, e.Role, e.Compression, e.Offset, humanBytes(e.CompressedSize), humanBytes(e.UncompressedSize), e.SHA256[:16], delta)
+	}
+	return nil
+}
+
+func runVerify(args []string) error {
+	if len(args) != 1 {
+		return errors.New("verify requires one file path")
+	}
+	manifest, err := ape.Verify(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("OK: %s (%s, %d verified targets)\n", args[0], manifest.Format, len(manifest.Entries))
+	return nil
+}
+
+func runExtract(args []string) error {
+	var file, targetStr, outPath string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-o" || args[i] == "--output" {
+			if i+1 >= len(args) {
+				return errors.New("-o requires an output path")
+			}
+			i++
+			outPath = args[i]
+			continue
+		}
+		if file == "" {
+			file = args[i]
+		} else if targetStr == "" {
+			targetStr = args[i]
+		} else {
+			return fmt.Errorf("unexpected argument %q", args[i])
+		}
+	}
+	if file == "" || targetStr == "" {
+		return errors.New("usage: gape extract <file> <os/arch> [-o output]")
+	}
+	t, err := ape.ParseTarget(targetStr)
+	if err != nil {
+		return err
+	}
+	data, err := ape.Extract(file, t)
+	if err != nil {
+		return err
+	}
+	if outPath == "" {
+		base := strings.TrimSuffix(filepath.Base(file), ".com")
+		outPath = fmt.Sprintf("%s-%s-%s", base, t.OS, t.Arch)
+		if t.OS == "windows" {
+			outPath += ".exe"
+		}
+	}
+	if err := os.WriteFile(outPath, data, 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("Extracted %s -> %s (%s)\n", t, outPath, humanBytes(int64(len(data))))
+	return nil
+}
+
+func runInstallLoader(args []string) error {
+	cacheDir := ""
+	if len(args) > 1 {
+		return errors.New("usage: gape install-loader [cache-dir]")
+	}
+	if len(args) == 1 {
+		cacheDir = args[0]
+	}
+	path, err := ape.InstallHostLoader(cacheDir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Installed gape fast-loader: %s\n", path)
+	return nil
+}
+
+func runInstallBinfmt(args []string) error {
+	loaderPath := ""
+	if len(args) > 1 {
+		return errors.New("usage: gape install-binfmt [loader-path]")
+	}
+	if len(args) == 1 {
+		loaderPath = args[0]
+	}
+	path, err := ape.InstallBinfmt(loaderPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Registered gape binfmt_misc loader: %s\n", path)
+	return nil
+}
+
+func runUninstallBinfmt(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: gape uninstall-binfmt")
+	}
+	if err := ape.UninstallBinfmt(); err != nil {
+		return err
+	}
+	fmt.Println("Unregistered gape binfmt_misc loader")
+	return nil
+}
+
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
