@@ -80,11 +80,40 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		t.Fatal(err)
 	}
 	packed := filepath.Join(dir, "packed.com")
-	if err := run([]string{"pack", "-o", packed, "--windows-amd64", extracted, "--target", "linux/amd64=" + fakeLinux}); err != nil {
+	if err := run([]string{"pack", "--auto-assimilate", "-o", packed, "--windows-amd64", extracted, "--target", "linux/amd64=" + fakeLinux}); err != nil {
 		t.Fatalf("gape pack: %v", err)
 	}
 	if err := run([]string{"verify", packed}); err != nil {
 		t.Fatalf("gape verify packed: %v", err)
+	}
+	if err := run([]string{"inspect", packed}); err != nil {
+		t.Fatalf("gape inspect packed: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		// Verify gape build --auto-assimilate replaces itself in-place on first run.
+		autoPath := filepath.Join(dir, "autoapp.com")
+		hostTarget := runtime.GOOS + "/" + runtime.GOARCH
+		if err := run([]string{"build", "--auto-assimilate", "-o", autoPath, "--targets", "windows/amd64," + hostTarget, "."}); err != nil {
+			t.Fatalf("gape build --auto-assimilate: %v", err)
+		}
+		autoCache := filepath.Join(t.TempDir(), "autocache")
+		autoCmd1 := exec.Command(autoPath, "first")
+		autoCmd1.Env = append(os.Environ(), "GAPE_CACHE_DIR="+autoCache)
+		if out, err := autoCmd1.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "cli-ok:[first]" {
+			t.Fatalf("first auto-assimilate run: %v, out=%q", err, out)
+		}
+		after, err := os.ReadFile(autoPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(string(after), "MZqHpF='") {
+			t.Fatal("expected autoapp.com to be assimilated after first run")
+		}
+		autoCmd2 := exec.Command(autoPath, "second")
+		if out, err := autoCmd2.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "cli-ok:[second]" {
+			t.Fatalf("second native run after auto-assimilate: %v, out=%q", err, out)
+		}
 	}
 
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {

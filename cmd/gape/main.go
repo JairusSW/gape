@@ -103,6 +103,7 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   --no-loader                       Do not embed native fast-loader (uses portable POSIX shell extraction)
   --keep-symbols                    Do not automatically strip debug symbols (-s -w / -no-debug)
   --no-control-flags                Disable --assimilate and --gape-info runtime flags
+  --auto-assimilate                 Replace binary in-place with native executable on first Unix run (0ms startup thereafter)
   -j, --jobs <n>                    Parallel target builds (default: auto)
   -v                                Verbose build output
 `, gapeVersion())
@@ -120,6 +121,7 @@ func runBuild(args []string) error {
 		tinygo         bool
 		keepSymbols    bool
 		noControlFlags bool
+		autoAssimilate bool
 		noLoader       bool
 		verbose        bool
 		jobs           int
@@ -215,6 +217,8 @@ func runBuild(args []string) error {
 			keepSymbols = true
 		case arg == "--no-control-flags":
 			noControlFlags = true
+		case arg == "--auto-assimilate":
+			autoAssimilate = true
 		case arg == "--no-loader":
 			noLoader = true
 		case arg == "--asset":
@@ -318,6 +322,7 @@ func runBuild(args []string) error {
 		PackOptions: ape.Options{
 			Compression:    comp,
 			NoControlFlags: noControlFlags,
+			AutoAssimilate: autoAssimilate,
 			NoLoader:       noLoader,
 			BIOS:           sel.BIOS,
 			BIOSCode:       biosCode,
@@ -339,6 +344,7 @@ func runPack(args []string) error {
 		output         string
 		compressSpec   string
 		noControlFlags bool
+		autoAssimilate bool
 		noLoader       bool
 		biosFlag       bool
 		biosCode       []byte
@@ -369,6 +375,8 @@ func runPack(args []string) error {
 			compressSpec = strings.TrimPrefix(arg, "--compress=")
 		case arg == "--no-control-flags":
 			noControlFlags = true
+		case arg == "--auto-assimilate":
+			autoAssimilate = true
 		case arg == "--no-loader":
 			noLoader = true
 		case arg == "--asset":
@@ -468,6 +476,7 @@ func runPack(args []string) error {
 	manifest, err := ape.PackToFile(output, payloads, ape.Options{
 		Compression:    comp,
 		NoControlFlags: noControlFlags,
+		AutoAssimilate: autoAssimilate,
 		NoLoader:       noLoader,
 		BIOS:           biosFlag,
 		BIOSCode:       biosCode,
@@ -567,6 +576,9 @@ func runInspect(args []string) error {
 	}
 	fmt.Printf("Compression:   %s\n", manifest.Compression)
 	fmt.Printf("Control Flags: %v\n", manifest.ControlFlags)
+	if manifest.AutoAssimilate {
+		fmt.Println("Auto-Assimilate: true")
+	}
 	if len(manifest.Metadata) > 0 {
 		fmt.Println("Metadata:")
 		for k, v := range manifest.Metadata {
