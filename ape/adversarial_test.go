@@ -203,7 +203,7 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 		t.Fatalf("PackToFile race-auto: %v", err)
 	}
 	raceCache := filepath.Join(t.TempDir(), "race-cache")
-	raceEnv := append(os.Environ(), "GAPE_CACHE_DIR="+raceCache)
+	raceEnv := append(os.Environ(), "GAPE_CACHE_DIR="+raceCache, "LC_ALL=C")
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -223,10 +223,15 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 				if err == nil && strings.TrimSpace(string(out)) == want {
 					return
 				}
-				// Outer /bin/sh can hit an inherent ENOEXEC->open TOCTOU ("cannot execute binary file")
-				// if another worker atomically replaces racePath between execve and script open.
-				if attempt == 0 && strings.Contains(string(out), "cannot execute binary file") {
-					continue
+				// The outer shell can get ENOEXEC for the APE and then reopen the
+				// replacement ELF or Mach-O as shell input. Retry only if the
+				// expected native file has already replaced the APE.
+				diagnostic := string(out)
+				if attempt == 0 && (strings.Contains(diagnostic, "cannot execute binary file") ||
+					strings.Contains(diagnostic, racePath+": 1: Syntax error:")) {
+					if current, readErr := os.ReadFile(racePath); readErr == nil && bytes.Equal(current, hostBytes) {
+						continue
+					}
 				}
 				break
 			}
