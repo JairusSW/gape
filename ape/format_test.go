@@ -228,9 +228,11 @@ func TestPackWithBIOSMBRAndAllSevenOSes(t *testing.T) {
 	if raw[0x1FE] != 0x55 || raw[0x1FF] != 0xAA {
 		t.Fatalf("MBR signature = %02x %02x, want 55 AA", raw[0x1FE], raw[0x1FF])
 	}
-	if _, err := pe.Open(outPath); err != nil {
+	pf, err := pe.Open(outPath)
+	if err != nil {
 		t.Fatalf("debug/pe.Open with BIOS MBR: %v", err)
 	}
+	defer pf.Close()
 	if runtime.GOOS != "windows" {
 		infoCmd := exec.Command("/bin/sh", outPath, "--gape-info")
 		var stdout, stderr bytes.Buffer
