@@ -39,7 +39,7 @@
 * **Built-in `/zip` virtual filesystem.** Every `.com` binary is also a valid PKZIP archive — bundle assets with `--asset` and read them from any OS via `gape/zipfs`.
 * **Drop-in CLI & 1-line Go API.** Swap `go build` for `gape build`, pack binaries from any compiler with `gape pack`, or embed `gape.Build(...)` in your own toolchain.
 
-> Short for **Go Actually Portable Executable**. When googling, please use *[Safe Search](https://support.google.com/websearch/answer/510)*
+> Short for **Go Actually Portable Executable**. When googling, please use *[Safe Search](https://support.google.com/websearch/answer/510)* or append "Golang" to it
 
 ## Install
 
