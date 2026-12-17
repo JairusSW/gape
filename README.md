@@ -172,6 +172,7 @@ Measured on `true.com` comparing Cosmopolitan APE against `gape` (TinyGo and sta
 ### Runtime flags & environment variables
 
 - `./app.com --assimilate` — Atomically replaces `app.com` in-place with the host platform's native executable (ELF / Mach-O).
+- `gape build --auto-assimilate` (or `gape pack --auto-assimilate`) — Automatically assimilates the binary in-place on its first writable Unix run for 0ms native startup thereafter; set `GAPE_NO_ASSIMILATE=1` to opt out at runtime.
 - `./app.com --gape-info` — Prints format version, host OS/Arch, and embedded targets.
 - `GAPE_PASSTHROUGH=1` (or build with `--no-control-flags`) — Forwards every argument verbatim without intercepting control flags.
 - `GAPE_CACHE_DIR` — Overrides the Unix loader/cache directory (defaults to `$XDG_CACHE_HOME/gape` or `$HOME/.cache/gape`).
