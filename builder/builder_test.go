@@ -209,6 +209,23 @@ func TestResolveTargetsOSAndArchSelectors(t *testing.T) {
 	if _, err := ResolveTargets("plan9", "amd64", ""); err == nil {
 		t.Fatal("expected error for unsupported OS")
 	}
+
+	// Extended architectures and aliases.
+	selExt, err := ResolveTargets("linux", "arm,ppc64le,ppc64,s390x,loong64", "")
+	if err != nil {
+		t.Fatalf("ResolveTargets extended linux arches: %v", err)
+	}
+	if len(selExt.Targets) != 5 {
+		t.Fatalf("extended linux targets = %d (%v), want 5", len(selExt.Targets), selExt.Targets)
+	}
+	selAliases, err := ResolveTargets("linux,freebsd", "armv7,powerpc64le,loongarch64", "")
+	if err != nil {
+		t.Fatalf("ResolveTargets arch aliases: %v", err)
+	}
+	// linux: arm, ppc64le, loong64 (3) + freebsd: arm (1) = 4
+	if len(selAliases.Targets) != 4 {
+		t.Fatalf("alias targets = %d (%v), want 4", len(selAliases.Targets), selAliases.Targets)
+	}
 }
 
 func TestUncompressedFastLoaderColdAndWarm(t *testing.T) {

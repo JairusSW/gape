@@ -139,6 +139,16 @@ func unamePattern(osName, arch string, darwinRosettaFallback bool) string {
 			return `Linux?riscv64`
 		case "386":
 			return `Linux?i686|Linux?i386`
+		case "arm":
+			return `Linux?arm|Linux?armv*`
+		case "ppc64le":
+			return `Linux?ppc64le`
+		case "ppc64":
+			return `Linux?ppc64`
+		case "s390x":
+			return `Linux?s390x`
+		case "loong64":
+			return `Linux?loongarch64`
 		}
 	case "freebsd":
 		switch arch {
@@ -150,6 +160,8 @@ func unamePattern(osName, arch string, darwinRosettaFallback bool) string {
 			return `FreeBSD?riscv64`
 		case "386":
 			return `FreeBSD?i386`
+		case "arm":
+			return `FreeBSD?arm|FreeBSD?armv*`
 		}
 	case "openbsd":
 		switch arch {
@@ -161,6 +173,8 @@ func unamePattern(osName, arch string, darwinRosettaFallback bool) string {
 			return `OpenBSD?riscv64`
 		case "386":
 			return `OpenBSD?i386`
+		case "arm":
+			return `OpenBSD?arm|OpenBSD?armv*`
 		}
 	case "netbsd":
 		switch arch {
@@ -170,6 +184,8 @@ func unamePattern(osName, arch string, darwinRosettaFallback bool) string {
 			return `NetBSD?evbarm|NetBSD?arm64`
 		case "386":
 			return `NetBSD?i386`
+		case "arm":
+			return `NetBSD?arm|NetBSD?earm*`
 		}
 	}
 	return fmt.Sprintf("%q", osName+" "+arch)

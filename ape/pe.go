@@ -122,8 +122,12 @@ func relocatePE(peData []byte, headerStub []byte) ([]byte, uint32, uint32, error
 	ntAndSectionsLen := peSignatureSize + coffFileHeaderSize + uint32(sizeOptHdr) + uint32(numSections)*sectionHeaderSize
 	newSizeOfHeaders := alignUp32(peOffset+ntAndSectionsLen, fileAlign)
 	if minVirtualAddr != 0 && newSizeOfHeaders > minVirtualAddr {
-		return nil, 0, 0, fmt.Errorf("APE header stub (%d bytes) + PE headers (%d bytes) -> SizeOfHeaders %#x exceeds first section VirtualAddress %#x",
-			len(headerStub), ntAndSectionsLen, newSizeOfHeaders, minVirtualAddr)
+		over := newSizeOfHeaders - minVirtualAddr
+		if peOffset+ntAndSectionsLen > minVirtualAddr {
+			over = peOffset + ntAndSectionsLen - minVirtualAddr
+		}
+		return nil, 0, 0, fmt.Errorf("APE header stub (%d bytes) + PE headers (%d bytes) -> SizeOfHeaders %#x exceeds Windows PE first-section VirtualAddress %#x (%d bytes over budget; reduce bundled targets, omit --bios, or omit Windows)",
+			len(headerStub), ntAndSectionsLen, newSizeOfHeaders, minVirtualAddr, over)
 	}
 	if entryPoint != 0 && newSizeOfHeaders > entryPoint {
 		return nil, 0, 0, fmt.Errorf("relocated PE SizeOfHeaders %#x exceeds AddressOfEntryPoint %#x", newSizeOfHeaders, entryPoint)

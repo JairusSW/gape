@@ -35,7 +35,7 @@ var DefaultOSes = []string{"windows", "darwin", "linux"}
 var DefaultArches = []string{"amd64", "arm64"}
 
 // AllArches lists all CPU architectures supported by gape.
-var AllArches = []string{"amd64", "arm64", "riscv64", "386"}
+var AllArches = []string{"amd64", "arm64", "riscv64", "386", "arm", "ppc64le", "ppc64", "s390x", "loong64"}
 
 // Selection is the resolved set of OS/Arch build targets plus optional BIOS MBR boot support.
 type Selection struct {
@@ -258,6 +258,14 @@ func parseArchList(spec string) ([]string, error) {
 			name = "arm64"
 		case "x86", "i386", "i686":
 			name = "386"
+		case "armv7", "armv7l", "armv6", "armv6l", "armhf", "arm32":
+			name = "arm"
+		case "power64le", "powerpc64le":
+			name = "ppc64le"
+		case "power64", "powerpc64":
+			name = "ppc64"
+		case "loongarch64":
+			name = "loong64"
 		}
 		if !containsString(AllArches, name) {
 			return nil, fmt.Errorf("unsupported arch %q (supported: %s)", p, strings.Join(AllArches, ", "))
@@ -290,7 +298,8 @@ func ValidateTarget(t ape.Target) error {
 			return nil
 		}
 	case "linux":
-		if t.Arch == "amd64" || t.Arch == "arm64" || t.Arch == "riscv64" || t.Arch == "386" {
+		switch t.Arch {
+		case "amd64", "arm64", "riscv64", "386", "arm", "ppc64le", "ppc64", "s390x", "loong64":
 			return nil
 		}
 	case "darwin":
@@ -298,15 +307,18 @@ func ValidateTarget(t ape.Target) error {
 			return nil
 		}
 	case "freebsd":
-		if t.Arch == "amd64" || t.Arch == "arm64" || t.Arch == "riscv64" || t.Arch == "386" {
+		switch t.Arch {
+		case "amd64", "arm64", "riscv64", "386", "arm":
 			return nil
 		}
 	case "openbsd":
-		if t.Arch == "amd64" || t.Arch == "arm64" || t.Arch == "riscv64" || t.Arch == "386" {
+		switch t.Arch {
+		case "amd64", "arm64", "riscv64", "386", "arm":
 			return nil
 		}
 	case "netbsd":
-		if t.Arch == "amd64" || t.Arch == "arm64" || t.Arch == "386" {
+		switch t.Arch {
+		case "amd64", "arm64", "386", "arm":
 			return nil
 		}
 	}

@@ -163,7 +163,7 @@ Measured on `true.com` comparing Cosmopolitan APE against `gape` (TinyGo and sta
 
 ## Platforms
 
-`gape` targets **Windows**, **macOS**, **Linux**, **FreeBSD**, **NetBSD**, **OpenBSD**, and **IBM PC BIOS** across `amd64`, `arm64`, `riscv64`, and `386`.
+`gape` targets **Windows**, **macOS**, **Linux**, **FreeBSD**, **NetBSD**, **OpenBSD**, and **IBM PC BIOS** across `amd64`, `arm64`, `riscv64`, `386`, `arm`, `ppc64le`, `ppc64`, `s390x`, and `loong64`.
 
 ### Runtime flags & environment variables
 

@@ -92,7 +92,7 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   -o <file>                         Output APE path (default: <package>.com)
   --os <list>                       Comma-separated OSes: windows,darwin,linux,freebsd,netbsd,openbsd,bios
                                     (or presets: default, unix, all)
-  --arch <list>                     Comma-separated arches: amd64,arm64,riscv64,386
+  --arch <list>                     Comma-separated arches: amd64,arm64,riscv64,386,arm,ppc64le,ppc64,s390x,loong64
                                     (or presets: default, all)
   --targets <list>                  Explicit comma-separated os/arch targets (mutually exclusive with --os/--arch)
   --bios                            Include a bootable 16-bit x86 BIOS Master Boot Record (sector 0, 0x55AA)

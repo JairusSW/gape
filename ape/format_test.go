@@ -552,3 +552,81 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 		})
 	}
 }
+
+func TestExtendedArchesAndPEHeaderBudgetError(t *testing.T) {
+	// 1. Extended arches auto-select zstd where a native loader exists and gzip elsewhere.
+	payloads := []Payload{
+		{OS: "linux", Arch: "amd64", Data: []byte("\x7fELF-linux-amd64")},
+		{OS: "linux", Arch: "arm", Data: []byte("\x7fELF-linux-arm")},
+		{OS: "linux", Arch: "ppc64le", Data: []byte("\x7fELF-linux-ppc64le")},
+		{OS: "linux", Arch: "ppc64", Data: []byte("\x7fELF-linux-ppc64")},
+		{OS: "linux", Arch: "s390x", Data: []byte("\x7fELF-linux-s390x")},
+		{OS: "linux", Arch: "loong64", Data: []byte("\x7fELF-linux-loong64")},
+		{OS: "freebsd", Arch: "arm", Data: []byte("\x7fELF-freebsd-arm")},
+		{OS: "openbsd", Arch: "arm", Data: []byte("\x7fELF-openbsd-arm")},
+		{OS: "netbsd", Arch: "arm", Data: []byte("\x7fELF-netbsd-arm")},
+	}
+	outPath := filepath.Join(t.TempDir(), "ext-arches.com")
+	m, err := PackToFile(outPath, payloads, Options{Compression: CompressionZstd})
+	if err != nil {
+		t.Fatalf("PackToFile extended arches: %v", err)
+	}
+	if _, err := Verify(outPath); err != nil {
+		t.Fatalf("Verify extended arches: %v", err)
+	}
+	for _, e := range m.Entries {
+		if e.OS == "linux" && e.Arch == "amd64" {
+			if e.Compression != CompressionZstd {
+				t.Fatalf("linux/amd64 compression = %s, want zstd", e.Compression)
+			}
+		} else if e.Compression != CompressionGzip {
+			t.Fatalf("%s/%s compression = %s, want gzip fallback", e.OS, e.Arch, e.Compression)
+		}
+	}
+
+	// 2. Packing too many targets alongside Windows PE + BIOS returns an actionable budget error.
+	if _, err := exec.LookPath("go"); err != nil {
+		return
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/budgettest\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	winExe := filepath.Join(dir, "win.exe")
+	wcmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", winExe, ".")
+	wcmd.Dir = dir
+	wcmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := wcmd.CombinedOutput(); err != nil {
+		t.Fatalf("build windows/amd64: %v\n%s", err, out)
+	}
+	winBytes, err := os.ReadFile(winExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge := append([]Payload{
+		{OS: "windows", Arch: "amd64", Data: winBytes},
+		{OS: "darwin", Arch: "amd64", Data: []byte("a")},
+		{OS: "darwin", Arch: "arm64", Data: []byte("a")},
+		{OS: "linux", Arch: "arm64", Data: []byte("a")},
+		{OS: "linux", Arch: "riscv64", Data: []byte("a")},
+		{OS: "linux", Arch: "386", Data: []byte("a")},
+		{OS: "freebsd", Arch: "amd64", Data: []byte("a")},
+		{OS: "freebsd", Arch: "arm64", Data: []byte("a")},
+		{OS: "freebsd", Arch: "riscv64", Data: []byte("a")},
+		{OS: "freebsd", Arch: "386", Data: []byte("a")},
+		{OS: "openbsd", Arch: "amd64", Data: []byte("a")},
+		{OS: "openbsd", Arch: "arm64", Data: []byte("a")},
+		{OS: "openbsd", Arch: "riscv64", Data: []byte("a")},
+		{OS: "openbsd", Arch: "386", Data: []byte("a")},
+		{OS: "netbsd", Arch: "amd64", Data: []byte("a")},
+		{OS: "netbsd", Arch: "arm64", Data: []byte("a")},
+		{OS: "netbsd", Arch: "386", Data: []byte("a")},
+	}, payloads...)
+	_, _, err = Pack(huge, Options{BIOS: true})
+	if err == nil || !strings.Contains(err.Error(), "over budget") {
+		t.Fatalf("expected actionable PE header budget error, got: %v", err)
+	}
+}
