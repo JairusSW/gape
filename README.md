@@ -165,6 +165,20 @@ Measured on `true.com` comparing Cosmopolitan APE against `gape` (TinyGo and sta
 
 `gape` targets **Windows**, **macOS**, **Linux**, **FreeBSD**, **NetBSD**, **OpenBSD**, and **IBM PC BIOS** across `amd64`, `arm64`, `riscv64`, `386`, `arm`, `ppc64le`, `ppc64`, `s390x`, and `loong64`.
 
+| OS | Architectures | Execution Path | Default Compression | 0-Byte Disk Writes | Default Build |
+| --- | --- | --- | --- | --- | --- |
+| **Windows** | `amd64`¹, `arm64` | Native PE32+ at offset `0` (**0.00 ms** overhead) | Uncompressed (PE dict base) | Yes | `amd64` |
+| **macOS** | `amd64`, `arm64` | In-memory Mach-O fast-loader (`gape-ldr`) | Zstd + cross-OS delta | Yes | `amd64`, `arm64` |
+| **Linux** | `amd64`, `arm64` | In-memory ELF64 fast-loader (`gape-ldr` / `binfmt_misc`) | Zstd + cross-OS delta | Yes | `amd64`, `arm64` |
+| **Linux** | `riscv64`, `386`, `arm`, `ppc64le`, `ppc64`, `s390x`, `loong64` | Portable POSIX `/bin/sh` (`dd \| gzip -dc`) | Gzip (auto fallback) | Cached in `$GAPE_CACHE_DIR` | Opt-in (`--arch` / `--targets`) |
+| **FreeBSD** | `amd64`, `arm64` | In-memory ELF64 fast-loader (`gape-ldr`) | Zstd + cross-OS delta | Yes | Opt-in (`--os freebsd`) |
+| **FreeBSD** | `riscv64`, `386`, `arm` | Portable POSIX `/bin/sh` (`dd \| gzip -dc`) | Gzip (auto fallback) | Cached in `$GAPE_CACHE_DIR` | Opt-in (`--os` / `--arch`) |
+| **OpenBSD** | `amd64`, `arm64`, `riscv64`, `386`, `arm` | Portable POSIX `/bin/sh` (`dd \| gzip -dc`) | Gzip (auto fallback) | Cached in `$GAPE_CACHE_DIR` | Opt-in (`--os openbsd`) |
+| **NetBSD** | `amd64`, `arm64`, `386`, `arm` | Portable POSIX `/bin/sh` (`dd \| gzip -dc`) | Gzip (auto fallback) | Cached in `$GAPE_CACHE_DIR` | Opt-in (`--os netbsd`) |
+| **IBM PC BIOS** | `x86` (16-bit real mode) | Bootable MBR sector 0 (`0x55AA`) | Uncompressed (512 B) | Yes | Opt-in (`--bios`) |
+
+¹ `windows/amd64` runs natively on x64 Windows and via Prism emulation on ARM64 Windows. Only one Windows PE image can sit at offset `0`; when packing many targets alongside Windows PE + BIOS, `gape` enforces the 4 KiB Windows PE `SizeOfHeaders` limit with an actionable error.
+
 ### Runtime flags & environment variables
 
 - `./app.com --assimilate` — Atomically replaces `app.com` in-place with the host platform's native executable (ELF / Mach-O).
