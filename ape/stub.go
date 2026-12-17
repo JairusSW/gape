@@ -313,10 +313,10 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 			condition += "||"
 		}
 		condition += "{ [ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ];}"
-		fmt.Fprintf(&b, "%s&&ln -L \"$s\" \"$k\" 2>/dev/null&&{ S=$k;trap _u 0;[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
+		fmt.Fprintf(&b, "%s&&{ ln -L \"$s\" \"$k\" 2>/dev/null&&{ S=$k;trap _u 0;};[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
 	}
 	// 5. First-run / control-flag path: single `uname -sm` fork.
-	b.WriteString("um=$(uname -sm 2>/dev/null)\n")
+	b.WriteString("um=$(uname -sm)\n")
 	if cfg.controlFlags {
 		list := stubTargetList(cfg)
 		fmt.Fprintf(&b, "[ \"x$f\" = x--gape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))

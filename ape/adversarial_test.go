@@ -227,8 +227,11 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 				// replacement ELF or Mach-O as shell input. Retry only if the
 				// expected native file has already replaced the APE.
 				diagnostic := string(out)
-				if attempt == 0 && (strings.Contains(diagnostic, "cannot execute binary file") ||
-					strings.Contains(diagnostic, racePath+": 1: Syntax error:")) {
+				outerError := strings.Contains(diagnostic, racePath+":") &&
+					(strings.Contains(diagnostic, "cannot execute binary file") ||
+						strings.Contains(diagnostic, "Exec format error") ||
+						strings.Contains(diagnostic, "Syntax error:"))
+				if attempt == 0 && outerError {
 					if current, readErr := os.ReadFile(racePath); readErr == nil && bytes.Equal(current, hostBytes) {
 						continue
 					}
