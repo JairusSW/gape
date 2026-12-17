@@ -128,6 +128,9 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
+	buildCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	payloads := make([]ape.Payload, len(targets))
 	errs := make([]error, len(targets))
 	sem := make(chan struct{}, concurrency)
@@ -146,8 +149,8 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
-				errs[idx] = ctx.Err()
+			case <-buildCtx.Done():
+				errs[idx] = buildCtx.Err()
 				return
 			}
 
@@ -157,16 +160,18 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 			}
 			binPath := filepath.Join(tmpDir, outName)
 
-			if err := compileTarget(ctx, toolPath, binPath, t, packages, opts, stderr, &stderrMu); err != nil {
+			if err := compileTarget(buildCtx, toolPath, binPath, t, packages, opts, stderr, &stderrMu); err != nil {
 				errs[idx] = fmt.Errorf("build %s: %w", t, err)
+				cancel()
 				return
 			}
 			if opts.TinyGo && !opts.KeepSymbols {
-				stripTinyGoBinary(ctx, binPath, t)
+				stripTinyGoBinary(buildCtx, binPath, t)
 			}
 			data, err := os.ReadFile(binPath)
 			if err != nil {
 				errs[idx] = fmt.Errorf("read %s binary: %w", t, err)
+				cancel()
 				return
 			}
 			payloads[idx] = ape.Payload{
@@ -178,10 +183,17 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	}
 	wg.Wait()
 
+	var firstErr error
 	for _, err := range errs {
-		if err != nil {
-			return nil, err
+		if err == nil {
+			continue
 		}
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
 	}
 
 	manifest, err := ape.PackToFile(output, payloads, opts.PackOptions)
@@ -240,10 +252,10 @@ func compileTarget(ctx context.Context, toolPath, binPath string, t ape.Target, 
 		args = append(args, "-o", binPath)
 		args = append(args, pkgs...)
 	} else {
-		if !hasFlag(opts.GoFlags, "-buildvcs") {
+		if !hasFlag(opts.GoFlags, "-buildvcs") && !hasFlag(targetFlags, "-buildvcs") {
 			args = append(args, "-buildvcs=false")
 		}
-		if !opts.DisableTrimPath && !hasFlag(opts.GoFlags, "-trimpath") {
+		if !opts.DisableTrimPath && !hasFlag(opts.GoFlags, "-trimpath") && !hasFlag(targetFlags, "-trimpath") {
 			args = append(args, "-trimpath")
 		}
 		allFlags := append(append([]string(nil), opts.GoFlags...), targetFlags...)
@@ -378,16 +390,22 @@ func defaultOutputName(dir string, pkgs []string) string {
 }
 
 func mergeEnv(base []string, overrides []string) []string {
+	norm := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
 	drop := make(map[string]struct{}, len(overrides))
 	for _, kv := range overrides {
 		if k, _, ok := strings.Cut(kv, "="); ok {
-			drop[k] = struct{}{}
+			drop[norm(k)] = struct{}{}
 		}
 	}
 	env := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
 		if k, _, ok := strings.Cut(kv, "="); ok {
-			if _, skip := drop[k]; skip {
+			if _, skip := drop[norm(k)]; skip {
 				continue
 			}
 		}
