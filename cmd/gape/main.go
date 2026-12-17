@@ -136,10 +136,10 @@ func runBuild(args []string) error {
 
 	// Flags that take a separate argument in `go build` / `tinygo build`.
 	valueGoFlags := map[string]bool{
-		"-tags": true, "-ldflags": true, "-gcflags": true, "-asmflags": true,
+		"-C": true, "-tags": true, "-ldflags": true, "-gcflags": true, "-asmflags": true,
 		"-mod": true, "-modfile": true, "-overlay": true, "-p": true,
 		"-pkgdir": true, "-compiler": true, "-gccgoflags": true, "-installsuffix": true,
-		"-buildmode": true, "-buildvcs": true, "-pgo": true, "-covermode": true,
+		"-buildmode": true, "-pgo": true, "-covermode": true,
 		"-coverpkg": true, "-opt": true, "-gc": true, "-scheduler": true,
 		"-target": true, "-stack-size": true, "-llvm-features": true,
 	}
@@ -347,7 +347,7 @@ func runBuild(args []string) error {
 	if err != nil {
 		return err
 	}
-	if verbose {
+	if verbose && res.Manifest != nil {
 		fmt.Fprintf(os.Stderr, "gape: built %s (%s, %d targets)\n", res.Output, humanBytes(res.Size), len(res.Manifest.Entries))
 	}
 	return nil
@@ -507,6 +507,15 @@ func runPack(args []string) error {
 	comp, err := ape.ParseCompression(compressSpec)
 	if err != nil {
 		return err
+	}
+	for _, p := range payloads {
+		if p.OS == "bios" {
+			continue
+		}
+		target := ape.Target{OS: p.OS, Arch: p.Arch}
+		if err := ape.ValidateExecutable(target, p.Data); err != nil {
+			return fmt.Errorf("%s: %w", target, err)
+		}
 	}
 	manifest, err := ape.PackToFile(output, payloads, ape.Options{
 		Compression:    comp,

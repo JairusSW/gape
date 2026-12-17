@@ -158,6 +158,7 @@ type Manifest struct {
 	HasWindowsPE   bool              `json:"has_windows_pe"`
 	HasBIOS        bool              `json:"has_bios,omitempty"`
 	PEOffset       uint32            `json:"pe_offset,omitempty"`
+	PEFileChecksum bool              `json:"pe_file_checksum,omitempty"`
 	PESize         int64             `json:"pe_size,omitempty"`
 	Compression    Compression       `json:"compression"`
 	ControlFlags   bool              `json:"control_flags"`
@@ -237,6 +238,9 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		if t.OS == "" || t.Arch == "" {
 			return nil, nil, fmt.Errorf("ape: payload %d has empty os or arch", i)
 		}
+		if err := ValidateTarget(t); err != nil {
+			return nil, nil, err
+		}
 		if len(p.Data) == 0 {
 			return nil, nil, fmt.Errorf("ape: payload %s is empty", t)
 		}
@@ -244,6 +248,9 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 			return nil, nil, fmt.Errorf("ape: duplicate payload for %s", t)
 		}
 		seen[t] = true
+		if _, err := checkExecutable(t, p.Data); err != nil {
+			return nil, nil, fmt.Errorf("ape: %s: %w", t, err)
+		}
 		p.OS, p.Arch = t.OS, t.Arch
 
 		if t.OS == "windows" {
@@ -387,6 +394,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		HasBIOS:        enableBIOS,
 		PEOffset:       peOffset,
 		PESize:         peSize,
+		PEFileChecksum: winPayload != nil,
 		Compression:    comp,
 		ControlFlags:   controlFlags,
 		AutoAssimilate: opts.AutoAssimilate,
@@ -444,7 +452,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		savedLfanew := [4]byte{out[0x3C], out[0x3D], out[0x3E], out[0x3F]}
 		copy(out[:len(stubPass2)], stubPass2)
 		copy(out[0x3C:0x40], savedLfanew[:])
-		updatePEChecksum(out[:peSize], peOffset)
+		updatePEChecksum(out, peOffset)
 		if err := validatePE(out[:peSize]); err != nil {
 			return nil, nil, fmt.Errorf("ape: relocated PE validation failed: %w", err)
 		}
@@ -587,6 +595,19 @@ func validateExtraAssets(assets []Asset) error {
 		}
 		seen[a.Path] = true
 	}
+	for _, a := range assets {
+		for path := a.Path; ; {
+			i := strings.LastIndexByte(path, '/')
+			if i < 0 {
+				break
+			}
+			parent := path[:i]
+			if seen[parent] {
+				return fmt.Errorf("ape: asset %q conflicts with file %q", a.Path, parent)
+			}
+			path = parent
+		}
+	}
 	return nil
 }
 
@@ -668,7 +689,7 @@ func decompressEntry(apeData []byte, entry ManifestEntry) ([]byte, error) {
 }
 
 func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map[int64][]byte) ([]byte, error) {
-	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(apeData)) {
+	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset > int64(len(apeData))-entry.CompressedSize {
 		return nil, fmt.Errorf("entry %s/%s out of bounds", entry.OS, entry.Arch)
 	}
 	slice := apeData[entry.Offset : entry.Offset+entry.CompressedSize]
@@ -698,7 +719,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map
 	case CompressionZstd:
 		var dict []byte
 		if entry.DictSize > 0 {
-			if entry.DictOffset < 0 || entry.DictOffset+entry.DictSize > int64(len(apeData)) {
+			if entry.DictOffset < 0 || entry.DictOffset > int64(len(apeData))-entry.DictSize {
 				return nil, fmt.Errorf("entry %s/%s dictionary out of bounds", entry.OS, entry.Arch)
 			}
 			dslice := apeData[entry.DictOffset : entry.DictOffset+entry.DictSize]
@@ -840,7 +861,11 @@ func Verify(path string) (*Manifest, error) {
 		if err := validatePE(data[:m.PESize]); err != nil {
 			return nil, fmt.Errorf("ape: invalid PE image: %w", err)
 		}
-		if err := verifyPEChecksum(data[:m.PESize], m.PEOffset); err != nil {
+		checksumImage := data
+		if !m.PEFileChecksum {
+			checksumImage = data[:m.PESize]
+		}
+		if err := verifyPEChecksum(checksumImage, m.PEOffset); err != nil {
 			return nil, fmt.Errorf("ape: invalid PE image: %w", err)
 		}
 	}
@@ -851,6 +876,12 @@ func Verify(path string) (*Manifest, error) {
 	dictCache := make(map[int64][]byte)
 	for _, entry := range m.Entries {
 		if entry.Role == "pe" {
+			if !m.HasWindowsPE {
+				return nil, fmt.Errorf("ape: missing PE image for %s/%s", entry.OS, entry.Arch)
+			}
+			if err := ValidateExecutable(Target{OS: entry.OS, Arch: entry.Arch}, data[:m.PESize]); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if entry.Role == "bios" {
@@ -865,7 +896,7 @@ func Verify(path string) (*Manifest, error) {
 			}
 			continue
 		}
-		if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(data)) {
+		if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset > int64(len(data))-entry.CompressedSize {
 			return nil, fmt.Errorf("ape: entry %s/%s out of bounds (%d+%d > %d)", entry.OS, entry.Arch, entry.Offset, entry.CompressedSize, len(data))
 		}
 		slice := data[entry.Offset : entry.Offset+entry.CompressedSize]
@@ -893,6 +924,9 @@ func Verify(path string) (*Manifest, error) {
 		}
 		if int64(len(raw)) != entry.UncompressedSize {
 			return nil, fmt.Errorf("ape: entry %s/%s uncompressed size mismatch (%d != %d)", entry.OS, entry.Arch, len(raw), entry.UncompressedSize)
+		}
+		if _, err := checkExecutable(Target{OS: entry.OS, Arch: entry.Arch}, raw); err != nil {
+			return nil, err
 		}
 		sum := sha256.Sum256(raw)
 		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
@@ -946,6 +980,9 @@ func Extract(path string, target Target) ([]byte, error) {
 				}
 				out := make([]byte, m.PESize)
 				copy(out, data[:m.PESize])
+				if m.PEFileChecksum {
+					updatePEChecksum(out, m.PEOffset)
+				}
 				return out, nil
 			}
 			return decompressEntry(data, entry)

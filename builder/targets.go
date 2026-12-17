@@ -291,36 +291,4 @@ func containsString(list []string, want string) bool {
 }
 
 // ValidateTarget checks whether target is supported by gape's APE format.
-func ValidateTarget(t ape.Target) error {
-	switch t.OS {
-	case "windows":
-		if t.Arch == "amd64" || t.Arch == "arm64" {
-			return nil
-		}
-	case "linux":
-		switch t.Arch {
-		case "amd64", "arm64", "riscv64", "386", "arm", "ppc64le", "ppc64", "s390x", "loong64":
-			return nil
-		}
-	case "darwin":
-		if t.Arch == "amd64" || t.Arch == "arm64" {
-			return nil
-		}
-	case "freebsd":
-		switch t.Arch {
-		case "amd64", "arm64", "riscv64", "386", "arm":
-			return nil
-		}
-	case "openbsd":
-		switch t.Arch {
-		case "amd64", "arm64", "riscv64", "386", "arm":
-			return nil
-		}
-	case "netbsd":
-		switch t.Arch {
-		case "amd64", "arm64", "386", "arm":
-			return nil
-		}
-	}
-	return fmt.Errorf("unsupported APE target %s", t)
-}
+func ValidateTarget(t ape.Target) error { return ape.ValidateTarget(t) }

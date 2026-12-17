@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -134,6 +135,7 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	payloads := make([]ape.Payload, len(targets))
 	errs := make([]error, len(targets))
 	sem := make(chan struct{}, concurrency)
+	dryRun := !opts.TinyGo && enabledFlag(opts.GoFlags, "-n")
 	var wg sync.WaitGroup
 	var stderrMu sync.Mutex
 
@@ -165,12 +167,20 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 				cancel()
 				return
 			}
+			if dryRun {
+				return
+			}
 			if opts.TinyGo && !opts.KeepSymbols {
 				stripTinyGoBinary(buildCtx, binPath, t)
 			}
 			data, err := os.ReadFile(binPath)
 			if err != nil {
 				errs[idx] = fmt.Errorf("read %s binary: %w", t, err)
+				cancel()
+				return
+			}
+			if err := ape.ValidateExecutable(t, data); err != nil {
+				errs[idx] = fmt.Errorf("build %s: %w", t, err)
 				cancel()
 				return
 			}
@@ -196,6 +206,9 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 		return nil, firstErr
 	}
 
+	if dryRun {
+		return &Result{Output: output}, nil
+	}
 	manifest, err := ape.PackToFile(output, payloads, opts.PackOptions)
 	if err != nil {
 		return nil, err
@@ -259,6 +272,18 @@ func compileTarget(ctx context.Context, toolPath, binPath string, t ape.Target, 
 			args = append(args, "-trimpath")
 		}
 		allFlags := append(append([]string(nil), opts.GoFlags...), targetFlags...)
+		// The Go command accepts -C only before its other build flags.
+		for i, f := range allFlags {
+			count := 1
+			if f == "-C" && i+1 < len(allFlags) {
+				count = 2
+			} else if !strings.HasPrefix(f, "-C=") {
+				continue
+			}
+			args = append(append([]string{"build"}, allFlags[i:i+count]...), args[1:]...)
+			allFlags = append(allFlags[:i], allFlags[i+count:]...)
+			break
+		}
 		if !opts.KeepSymbols {
 			allFlags = injectStripLDFlags(allFlags)
 		}
@@ -271,7 +296,7 @@ func compileTarget(ctx context.Context, toolPath, binPath string, t ape.Target, 
 		"GOOS=" + t.OS,
 		"GOARCH=" + t.Arch,
 	}
-	if !opts.TinyGo {
+	if !opts.TinyGo && !enabledFlag(append(append([]string(nil), opts.GoFlags...), targetFlags...), "-race") {
 		envOverrides = append(envOverrides, "CGO_ENABLED=0")
 	}
 	envOverrides = append(envOverrides, opts.Env...)
@@ -291,7 +316,7 @@ func compileTarget(ctx context.Context, toolPath, binPath string, t ape.Target, 
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
-	if opts.Verbose && out.Len() > 0 {
+	if (opts.Verbose || !opts.TinyGo && enabledFlag(opts.GoFlags, "-n")) && out.Len() > 0 {
 		stderrMu.Lock()
 		_, _ = fmt.Fprintf(stderr, "[gape %s]\n%s\n", t, strings.TrimSpace(out.String()))
 		stderrMu.Unlock()
@@ -354,6 +379,19 @@ func appendStripFlags(existing string) string {
 		existing = strings.TrimSpace(existing + " -buildid=")
 	}
 	return existing
+}
+
+func enabledFlag(flags []string, flag string) bool {
+	for i := len(flags) - 1; i >= 0; i-- {
+		if flags[i] == flag {
+			return true
+		}
+		if value, ok := strings.CutPrefix(flags[i], flag+"="); ok {
+			enabled, err := strconv.ParseBool(value)
+			return err == nil && enabled
+		}
+	}
+	return false
 }
 
 func hasFlag(flags []string, prefix string) bool {
