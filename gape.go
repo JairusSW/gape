@@ -236,6 +236,16 @@ func WithNoControlFlags() BuildOption {
 	}
 }
 
+// WithAutoAssimilate causes the Unix bootstrapper to atomically replace the APE
+// file in-place with the host's native executable on first run (when writable
+// and GAPE_NO_ASSIMILATE is unset), giving 0ms native startup thereafter.
+func WithAutoAssimilate() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.AutoAssimilate = true
+		return nil
+	}
+}
+
 // WithKeepSymbols disables automatic debug/symbol stripping (-s -w / -no-debug).
 func WithKeepSymbols() BuildOption {
 	return func(c *buildConfig) error {
@@ -399,6 +409,14 @@ func PackNoLoader() PackOption {
 func PackNoControlFlags() PackOption {
 	return func(o *ape.Options) error {
 		o.NoControlFlags = true
+		return nil
+	}
+}
+
+// PackAutoAssimilate enables in-place native assimilation on first Unix run.
+func PackAutoAssimilate() PackOption {
+	return func(o *ape.Options) error {
+		o.AutoAssimilate = true
 		return nil
 	}
 }
