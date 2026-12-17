@@ -67,11 +67,16 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		t.Fatalf("gape verify: %v", err)
 	}
 	extracted := filepath.Join(dir, "extracted-win.exe")
-	if err := run([]string{"extract", outPath, "windows/amd64", "-o", extracted}); err != nil {
+	if err := run([]string{"extract", outPath, "windows/amd64", "-o=" + extracted}); err != nil {
 		t.Fatalf("gape extract: %v", err)
 	}
 	if info, err := os.Stat(extracted); err != nil || info.Size() == 0 {
 		t.Fatalf("extracted binary invalid: %v, %v", info, err)
+	}
+	for _, sub := range []string{"pack", "inspect", "verify", "extract", "install-loader", "install-binfmt", "uninstall-binfmt"} {
+		if err := run([]string{sub, "--help"}); err != nil {
+			t.Fatalf("gape %s --help: %v", sub, err)
+		}
 	}
 
 	// Test pack subcommand using extracted binary + fake unix binary.

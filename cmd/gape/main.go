@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -96,6 +97,7 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   --targets <list>                  Explicit comma-separated os/arch targets (mutually exclusive with --os/--arch)
   --bios                            Include a bootable 16-bit x86 BIOS Master Boot Record (sector 0, 0x55AA)
   --bios-code <file>                Custom 16-bit x86 real-mode BIOS boot payload (implies --bios)
+  --bios-message <text>             Custom message printed by the built-in BIOS boot stub (implies --bios)
   --tinygo                          Use TinyGo instead of standard Go
   --compress <mode>                 Payload compression: zstd (default, with cross-OS delta), gzip, or none
   --asset <[zip=]file>              Bundle an extra file into the PKZIP overlay (repeatable; readable via zipfs)
@@ -118,6 +120,7 @@ func runBuild(args []string) error {
 		compressSpec   string
 		biosFlag       bool
 		biosCodePath   string
+		biosMessage    string
 		tinygo         bool
 		keepSymbols    bool
 		noControlFlags bool
@@ -192,6 +195,16 @@ func runBuild(args []string) error {
 			biosFlag = true
 		case strings.HasPrefix(arg, "--bios-code="):
 			biosCodePath = strings.TrimPrefix(arg, "--bios-code=")
+			biosFlag = true
+		case arg == "--bios-message":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			biosMessage = args[i]
+			biosFlag = true
+		case strings.HasPrefix(arg, "--bios-message="):
+			biosMessage = strings.TrimPrefix(arg, "--bios-message=")
 			biosFlag = true
 		case arg == "--targets" || arg == "-targets":
 			if i+1 >= len(args) {
@@ -326,6 +339,7 @@ func runBuild(args []string) error {
 			NoLoader:       noLoader,
 			BIOS:           sel.BIOS,
 			BIOSCode:       biosCode,
+			BIOSMessage:    biosMessage,
 			ExtraAssets:    assets,
 			Metadata:       metadata,
 		},
@@ -348,6 +362,7 @@ func runPack(args []string) error {
 		noLoader       bool
 		biosFlag       bool
 		biosCode       []byte
+		biosMessage    string
 		payloads       []ape.Payload
 		assets         []ape.Asset
 		metadata       map[string]string
@@ -355,6 +370,9 @@ func runPack(args []string) error {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "-h" || arg == "--help":
+			printUsage(os.Stdout)
+			return nil
 		case arg == "-o" || arg == "--output":
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s requires an argument", arg)
@@ -430,6 +448,23 @@ func runPack(args []string) error {
 			}
 			biosCode = data
 			biosFlag = true
+		case strings.HasPrefix(arg, "--bios-code="):
+			data, err := os.ReadFile(strings.TrimPrefix(arg, "--bios-code="))
+			if err != nil {
+				return err
+			}
+			biosCode = data
+			biosFlag = true
+		case arg == "--bios-message":
+			if i+1 >= len(args) {
+				return errors.New("--bios-message requires an argument")
+			}
+			i++
+			biosMessage = args[i]
+			biosFlag = true
+		case strings.HasPrefix(arg, "--bios-message="):
+			biosMessage = strings.TrimPrefix(arg, "--bios-message=")
+			biosFlag = true
 		case arg == "--target" || arg == "-t":
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s requires os/arch=path", arg)
@@ -480,6 +515,7 @@ func runPack(args []string) error {
 		NoLoader:       noLoader,
 		BIOS:           biosFlag,
 		BIOSCode:       biosCode,
+		BIOSMessage:    biosMessage,
 		ExtraAssets:    assets,
 		Metadata:       metadata,
 	})
@@ -538,6 +574,10 @@ func runInspect(args []string) error {
 	asJSON := false
 	var path string
 	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			printUsage(os.Stdout)
+			return nil
+		}
 		if arg == "--json" {
 			asJSON = true
 			continue
@@ -581,8 +621,13 @@ func runInspect(args []string) error {
 	}
 	if len(manifest.Metadata) > 0 {
 		fmt.Println("Metadata:")
-		for k, v := range manifest.Metadata {
-			fmt.Printf("  %s=%s\n", k, v)
+		keys := make([]string, 0, len(manifest.Metadata))
+		for k := range manifest.Metadata {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Printf("  %s=%s\n", k, manifest.Metadata[k])
 		}
 	}
 	fmt.Println("Targets:")
@@ -595,13 +640,21 @@ func runInspect(args []string) error {
 				delta = " [delta:pe]"
 			}
 		}
+		shortSHA := e.SHA256
+		if len(shortSHA) > 16 {
+			shortSHA = shortSHA[:16]
+		}
 		fmt.Printf("  %-15s %-4s  comp=%-4s  offset=%-10d  stored=%-10s  raw=%-10s  sha256=%s%s\n",
-			e.OS+"/"+e.Arch, e.Role, e.Compression, e.Offset, humanBytes(e.CompressedSize), humanBytes(e.UncompressedSize), e.SHA256[:16], delta)
+			e.OS+"/"+e.Arch, e.Role, e.Compression, e.Offset, humanBytes(e.CompressedSize), humanBytes(e.UncompressedSize), shortSHA, delta)
 	}
 	return nil
 }
 
 func runVerify(args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		printUsage(os.Stdout)
+		return nil
+	}
 	if len(args) != 1 {
 		return errors.New("verify requires one file path")
 	}
@@ -616,12 +669,24 @@ func runVerify(args []string) error {
 func runExtract(args []string) error {
 	var file, targetStr, outPath string
 	for i := 0; i < len(args); i++ {
+		if args[i] == "-h" || args[i] == "--help" {
+			printUsage(os.Stdout)
+			return nil
+		}
 		if args[i] == "-o" || args[i] == "--output" {
 			if i+1 >= len(args) {
 				return errors.New("-o requires an output path")
 			}
 			i++
 			outPath = args[i]
+			continue
+		}
+		if strings.HasPrefix(args[i], "-o=") {
+			outPath = strings.TrimPrefix(args[i], "-o=")
+			continue
+		}
+		if strings.HasPrefix(args[i], "--output=") {
+			outPath = strings.TrimPrefix(args[i], "--output=")
 			continue
 		}
 		if file == "" {
@@ -658,6 +723,10 @@ func runExtract(args []string) error {
 }
 
 func runInstallLoader(args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		printUsage(os.Stdout)
+		return nil
+	}
 	cacheDir := ""
 	if len(args) > 1 {
 		return errors.New("usage: gape install-loader [cache-dir]")
@@ -674,6 +743,10 @@ func runInstallLoader(args []string) error {
 }
 
 func runInstallBinfmt(args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		printUsage(os.Stdout)
+		return nil
+	}
 	loaderPath := ""
 	if len(args) > 1 {
 		return errors.New("usage: gape install-binfmt [loader-path]")
@@ -690,6 +763,10 @@ func runInstallBinfmt(args []string) error {
 }
 
 func runUninstallBinfmt(args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		printUsage(os.Stdout)
+		return nil
+	}
 	if len(args) != 0 {
 		return errors.New("usage: gape uninstall-binfmt")
 	}
