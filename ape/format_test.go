@@ -506,19 +506,21 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 				t.Fatalf("expected APE prefix preserved with GAPE_NO_ASSIMILATE=1")
 			}
 
-			// 3. Read-only file (0555) must run normally without assimilating.
-			if err := os.Chmod(appPath, 0o555); err != nil {
-				t.Fatal(err)
-			}
-			roCmd := exec.Command("/bin/sh", appPath, "readonly")
-			roCmd.Env = env
-			out, err = roCmd.CombinedOutput()
-			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:readonly" {
-				t.Fatalf("readonly run = %q, %v", out, err)
-			}
-			head, err = os.ReadFile(appPath)
-			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
-				t.Fatalf("expected APE prefix preserved when file is read-only")
+			// 3. Read-only file (0555) must run normally without assimilating (skipped as root, where [ -w ] is always true).
+			if os.Geteuid() != 0 {
+				if err := os.Chmod(appPath, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				roCmd := exec.Command("/bin/sh", appPath, "readonly")
+				roCmd.Env = env
+				out, err = roCmd.CombinedOutput()
+				if err != nil || strings.TrimSpace(string(out)) != "auto-ok:readonly" {
+					t.Fatalf("readonly run = %q, %v", out, err)
+				}
+				head, err = os.ReadFile(appPath)
+				if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
+					t.Fatalf("expected APE prefix preserved when file is read-only")
+				}
 			}
 
 			// 4. Writable normal run must auto-assimilate and execute with args.

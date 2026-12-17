@@ -268,7 +268,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// the shared native fast-loader ($L = $c/.gape-ldr-1) without even forking `uname`.
 	// Omitted for pure gzip builds so cold gzip binaries never hit exec-then-125 when a
 	// shared loader is already installed on the host.
-	b.WriteString("s=$0;case $s in */*);;*)s=$(command -v \"$s\" 2>/dev/null)||s=./$s;;esac\n")
+	b.WriteString("s=$0;case $s in */*);;*)s=$(command -v -- \"$s\" 2>/dev/null)||s=./$s;;esac\n")
 	b.WriteString("c=${GAPE_CACHE_DIR:-${XDG_CACHE_HOME:+$XDG_CACHE_HOME/gape}};c=${c:-${HOME:+$HOME/.cache/gape}}\n")
 	if cfg.controlFlags {
 		b.WriteString("f=${GAPE_PASSTHROUGH:+x}${1:-}\n")
@@ -290,7 +290,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	b.WriteString("um=$(uname -sm 2>/dev/null)\n")
 	if cfg.controlFlags {
 		list := stubTargetList(cfg)
-		fmt.Fprintf(&b, "[ \"$f\" = --gape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))
+		fmt.Fprintf(&b, "[ \"x$f\" = x--gape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))
 	}
 
 	hasDarwinAMD64 := false
@@ -409,10 +409,10 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 		b.WriteString("&&mv -f \"$a\" \"$s\"&&return;rm -f \"$a\";return 1;}\n")
 		if cfg.controlFlags {
-			b.WriteString("[ \"$f\" = --assimilate ]&&{ _a&&exit||exit 1;}\n")
+			b.WriteString("[ \"x$f\" = x--assimilate ]&&{ _a&&exit||exit 1;}\n")
 		}
 		if cfg.autoAssimilate {
-			b.WriteString("[ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ]&&_a 2>/dev/null&&exec \"$s\" \"$@\"\n")
+			b.WriteString("[ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ]&&{ _a 2>/dev/null||[ \"$(_d 0 2)\" != MZ ];}&&exec \"$s\" \"$@\"\n")
 		}
 	}
 

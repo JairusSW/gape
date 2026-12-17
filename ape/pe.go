@@ -190,8 +190,8 @@ func relocatePE(peData []byte, headerStub []byte) ([]byte, uint32, uint32, error
 			if dbgFileOff, ok := rvaToFileOffset(out, newSecTableOff, numSections, dbgRVA); ok {
 				count := dbgSize / debugDirectorySize
 				for i := uint32(0); i < count; i++ {
-					entryOff := dbgFileOff + i*debugDirectorySize
-					if int64(entryOff+debugDirectorySize) > int64(len(out)) {
+					entryOff := int64(dbgFileOff) + int64(i)*debugDirectorySize
+					if entryOff < 0 || entryOff+debugDirectorySize > int64(len(out)) {
 						break
 					}
 					ptrRaw := binary.LittleEndian.Uint32(out[entryOff+24 : entryOff+28])
@@ -223,8 +223,12 @@ func rvaToFileOffset(img []byte, secTableOff uint32, numSections uint16, rva uin
 		if rawSize > span {
 			span = rawSize
 		}
-		if rva >= vaddr && rva < vaddr+span {
-			return rawPtr + (rva - vaddr), true
+		if rva >= vaddr && uint64(rva) < uint64(vaddr)+uint64(span) {
+			off := uint64(rawPtr) + uint64(rva-vaddr)
+			if off > uint64(len(img)) {
+				return 0, false
+			}
+			return uint32(off), true
 		}
 	}
 	return 0, false

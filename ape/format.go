@@ -634,8 +634,18 @@ func zstdBytes(src []byte, rawDict []byte) ([]byte, error) {
 }
 
 func decompressZstd(src []byte, rawDict []byte, sizeHint int64) ([]byte, error) {
+	maxMem := uint64(64 << 20)
+	if sizeHint > 0 {
+		if want := uint64(sizeHint) * 4; want > maxMem {
+			maxMem = want
+		}
+		if maxMem > (512 << 20) {
+			maxMem = 512 << 20
+		}
+	}
 	opts := []zstd.DOption{
 		zstd.WithDecoderMaxWindow(128 << 20),
+		zstd.WithDecoderMaxMemory(maxMem),
 		zstd.WithDecoderConcurrency(1),
 	}
 	if len(rawDict) > 0 {
@@ -673,7 +683,18 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map
 			return nil, err
 		}
 		defer gr.Close()
-		return io.ReadAll(gr)
+		var r io.Reader = gr
+		if entry.UncompressedSize > 0 {
+			r = io.LimitReader(gr, entry.UncompressedSize+1)
+		}
+		out, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
+		if entry.UncompressedSize > 0 && int64(len(out)) > entry.UncompressedSize {
+			return nil, fmt.Errorf("gzip payload exceeds declared uncompressed size %d", entry.UncompressedSize)
+		}
+		return out, nil
 	case CompressionZstd:
 		var dict []byte
 		if entry.DictSize > 0 {
@@ -876,6 +897,24 @@ func Verify(path string) (*Manifest, error) {
 		sum := sha256.Sum256(raw)
 		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
 			return nil, fmt.Errorf("ape: entry %s/%s sha256 mismatch (%s != %s)", entry.OS, entry.Arch, got, entry.SHA256)
+		}
+	}
+	// Verify integrity (CRC32 + deflate stream) of all extra bundled assets in the PKZIP overlay.
+	for _, zf := range zr.File {
+		if zf.Name == ManifestZipPath || strings.HasPrefix(zf.Name, ".gape/") {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, fmt.Errorf("ape: open extra asset %q: %w", zf.Name, err)
+		}
+		_, copyErr := io.Copy(io.Discard, rc)
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return nil, fmt.Errorf("ape: verify extra asset %q: %w", zf.Name, copyErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("ape: close extra asset %q: %w", zf.Name, closeErr)
 		}
 	}
 	return m, nil
