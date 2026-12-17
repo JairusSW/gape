@@ -167,15 +167,14 @@ Measured on `true.com` comparing Cosmopolitan APE against `gape` (TinyGo and sta
 
 | OS \ Arch | `amd64` | `arm64` | `riscv64` | `386` | `arm` | `ppc64le` | `ppc64` | `s390x` | `loong64` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Windows** | ⚡¹ | ⚡ | — | — | — | — | — | — | — |
-| **macOS** | 🚀 | 🚀 | — | — | — | — | — | — | — |
-| **Linux** | 🚀 | 🚀 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **FreeBSD** | 🚀 | 🚀 | ✓ | ✓ | ✓ | — | — | — | — |
-| **OpenBSD** | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — |
-| **NetBSD** | ✓ | ✓ | — | ✓ | ✓ | — | — | — | — |
-| **IBM PC BIOS** | — | — | — | ⚡² | — | — | — | — | — |
+| **Windows** | ✓¹ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **macOS** | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **Linux** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **FreeBSD** | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **OpenBSD** | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **NetBSD** | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| **IBM PC BIOS** | ✗ | ✗ | ✗ | ✓² | ✗ | ✗ | ✗ | ✗ | ✗ |
 
-**Legend:** ⚡ Native kernel/BIOS execution (`0.00 ms` overhead, `0 B` disk writes) · 🚀 In-memory Zstd+delta fast-loader (`0 B` disk writes; `binfmt_misc` on Linux) · ✓ Portable POSIX `/bin/sh` + gzip fallback · — Unsupported.  
 Default `gape build` includes `windows/amd64`, `darwin/{amd64,arm64}`, and `linux/{amd64,arm64}` (others are opt-in via `--os`, `--arch`, `--targets`, or `--bios`).  
 ¹ `windows/amd64` runs natively on x64 and via Prism on ARM64 Windows (only one PE32+ image can sit at offset `0`). ² 16-bit x86 real-mode MBR in sector 0 (`0x55AA`).
 
