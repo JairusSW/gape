@@ -253,7 +253,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// Format: #z:<2char> <off:8x><len:8x><raw:8x><comp:1d><doff:8x><dlen:8x><draw:8x><df:1d><hash16>
 	for _, e := range cfg.entries {
 		code := loaderTargetCode(e.os, e.arch)
-		if code == "" {
+		if code == "" || !e.hasLoader {
 			continue
 		}
 		if e.offset > 0xFFFFFFFF || e.length > 0xFFFFFFFF || e.rawLength > 0xFFFFFFFF ||

@@ -186,6 +186,7 @@ func main() {
 			auto     bool
 		}{
 			{"portable", ape.CompressionZstd, true, false},
+			{"portable-direct", ape.CompressionNone, true, false},
 			{"gzip", ape.CompressionGzip, false, false},
 			{"auto-zstd", ape.CompressionZstd, false, true},
 			{"auto-direct", ape.CompressionZstd, false, true},
@@ -193,7 +194,8 @@ func main() {
 			{"auto-gzip", ape.CompressionGzip, false, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if tc.name == "auto-direct" && runtime.GOOS != "linux" {
+				direct := strings.HasSuffix(tc.name, "-direct")
+				if direct && runtime.GOOS != "linux" {
 					t.Skip("Linux direct loader")
 				}
 				app := filepath.Join(t.TempDir(), "with assets.com")
@@ -205,7 +207,7 @@ func main() {
 					t.Fatal(err)
 				}
 				launcher := "/bin/sh"
-				if tc.name == "auto-direct" {
+				if direct {
 					launcher = loader
 				}
 				cmd := exec.Command(launcher, app, "first")
@@ -213,8 +215,8 @@ func main() {
 				if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[first]" {
 					t.Fatalf("first launch: %v, %s", err, out)
 				}
-				if tc.name == "portable" {
-					cmd := exec.Command("/bin/sh", app, "reexec")
+				if tc.noLoader {
+					cmd := exec.Command(launcher, app, "reexec")
 					cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
 					if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[child]" {
 						t.Fatalf("native self-reexec: %v, %s", err, out)
