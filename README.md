@@ -26,7 +26,7 @@
   <a href="https://github.com/sponsors/JairusSW">sponsor us</a>
 </p>
 
-`gape` compiles any Go or TinyGo program into a single [Actually Portable Executable (APE)](https://jart.dev/ape.html) `.com` binary that runs natively across Windows, macOS, Linux, FreeBSD, NetBSD, OpenBSD, and IBM PC BIOS.
+`gape` compiles any Go or TinyGo program into a single [αcτµαlly pδrταblε εxεcµταblε (APE)](https://jart.dev/ape.html) `.com` binary that runs natively across Windows, macOS, Linux, FreeBSD, NetBSD, OpenBSD, and IBM PC BIOS!
 
 > [!NOTE]
 > `gape` is early and moving quickly. Bug reports, platform testing, and pull requests are very welcome!
@@ -39,7 +39,7 @@
 * **Built-in `/zip` virtual filesystem.** Every `.com` binary is also a valid PKZIP archive — bundle assets with `--asset` and read them from any OS via `gape/zipfs`.
 * **Drop-in CLI & 1-line Go API.** Swap `go build` for `gape build`, pack binaries from any compiler with `gape pack`, or embed `gape.Build(...)` in your own toolchain.
 
-> Short for **Go Actually Portable Executable**
+> Short for **Go Actually Portable Executable**. When googling, please use *[Safe Search](https://support.google.com/websearch/answer/510)*
 
 ## Install
 
