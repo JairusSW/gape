@@ -14874,7 +14874,29 @@ void ZSTD_wildcopy(void* dst, const void* src, ptrdiff_t length, ZSTD_overlap_e 
     BYTE* const oend = op + length;
 
     if (ovtype == ZSTD_overlap_src_before_dst && diff < WILDCOPY_VECLEN) {
-        /* Handle short offset copies. */
+        /* Handle short offset copies (diff >= 8). */
+#if defined(ZSTD_ARCH_X86_SSE2) || defined(ZSTD_ARCH_ARM_NEON)
+        if (diff == 8 && length > 16) {
+            /* 8-byte periodic pattern (e.g. offset 1/2/4/8): splat to 128-bit SIMD and store 32B/iter. */
+            U64 const w = MEM_read64(ip);
+#if defined(ZSTD_ARCH_X86_SSE2)
+            __m128i const v = _mm_set1_epi64x((long long)w);
+            do {
+                _mm_storeu_si128((__m128i*)op, v);
+                _mm_storeu_si128((__m128i*)(op + 16), v);
+                op += 32;
+            } while (op < oend);
+#else
+            uint64x2_t const v = vdupq_n_u64(w);
+            do {
+                vst1q_u64((uint64_t*)op, v);
+                vst1q_u64((uint64_t*)(op + 16), v);
+                op += 32;
+            } while (op < oend);
+#endif
+            return;
+        }
+#endif
         do {
             COPY8(op, ip);
         } while (op < oend);
@@ -20835,7 +20857,26 @@ typedef struct {
 HINT_INLINE void ZSTD_overlapCopy8(BYTE** op, BYTE const** ip, size_t offset) {
     assert(*ip <= *op);
     if (offset < 8) {
-        /* close range match, overlap */
+        /* Full-word 64-bit SWAR replication for common power-of-2 repeat offsets (1, 2, 4). */
+        if (offset == 1) {
+            MEM_write64(*op, (U64)(*ip)[0] * 0x0101010101010101ULL);
+            *ip = *op;
+            *op += 8;
+            return;
+        }
+        if (offset == 2) {
+            MEM_write64(*op, (U64)MEM_read16(*ip) * 0x0001000100010001ULL);
+            *ip = *op;
+            *op += 8;
+            return;
+        }
+        if (offset == 4) {
+            MEM_write64(*op, (U64)MEM_read32(*ip) * 0x0000000100000001ULL);
+            *ip = *op;
+            *op += 8;
+            return;
+        }
+        /* close range match, overlap (offsets 3, 5, 6, 7) */
         static const U32 dec32table[] = { 0, 1, 2, 1, 4, 4, 4, 4 };   /* added */
         static const int dec64table[] = { 8, 8, 8, 7, 8, 9,10,11 };   /* subtracted */
         int const sub2 = dec64table[offset];
@@ -21085,7 +21126,14 @@ size_t ZSTD_execSequence(BYTE* op,
         RETURN_ERROR_IF(UNLIKELY(sequence.offset > (size_t)(oLitEnd - virtualStart)), corruption_detected, "");
         match = dictEnd + (match - prefixStart);
         if (match + sequence.matchLength <= dictEnd) {
-            ZSTD_memmove(oLitEnd, match, sequence.matchLength);
+            if (LIKELY(match + sequence.matchLength + WILDCOPY_OVERLENGTH <= dictEnd)) {
+                ZSTD_copy16(oLitEnd, match);
+                if (UNLIKELY(sequence.matchLength > 16)) {
+                    ZSTD_wildcopy(oLitEnd + 16, match + 16, (ptrdiff_t)sequence.matchLength - 16, ZSTD_no_overlap);
+                }
+            } else {
+                ZSTD_memcpy(oLitEnd, match, sequence.matchLength);
+            }
             return sequenceLength;
         }
         /* span extDict & currentPrefixSegment */
@@ -21178,7 +21226,14 @@ size_t ZSTD_execSequenceSplitLitBuffer(BYTE* op,
         RETURN_ERROR_IF(UNLIKELY(sequence.offset > (size_t)(oLitEnd - virtualStart)), corruption_detected, "");
         match = dictEnd + (match - prefixStart);
         if (match + sequence.matchLength <= dictEnd) {
-            ZSTD_memmove(oLitEnd, match, sequence.matchLength);
+            if (LIKELY(match + sequence.matchLength + WILDCOPY_OVERLENGTH <= dictEnd)) {
+                ZSTD_copy16(oLitEnd, match);
+                if (UNLIKELY(sequence.matchLength > 16)) {
+                    ZSTD_wildcopy(oLitEnd + 16, match + 16, (ptrdiff_t)sequence.matchLength - 16, ZSTD_no_overlap);
+                }
+            } else {
+                ZSTD_memcpy(oLitEnd, match, sequence.matchLength);
+            }
             return sequenceLength;
         }
         /* span extDict & currentPrefixSegment */

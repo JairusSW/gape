@@ -125,12 +125,85 @@ static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *ke
 }
 
 #ifdef GAPE_FREESTANDING_MEM
+typedef uint32_t __attribute__((aligned(1))) gape_u32_ua;
 typedef uint64_t __attribute__((aligned(1))) gape_u64_ua;
 
-/* Fast 64-bit word memcpy/memmove/memset for freestanding zero-libc zstd decompression. */
+#if defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#define GAPE_SIMD_SSE2 1
+typedef __m128i gape_v128;
+static inline gape_v128 gape_vload(const void *p) { return _mm_loadu_si128((const __m128i *)p); }
+static inline void gape_vstore(void *p, gape_v128 v) { _mm_storeu_si128((__m128i *)p, v); }
+static inline gape_v128 gape_vsplat8(uint8_t b) { return _mm_set1_epi8((char)b); }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define GAPE_SIMD_NEON 1
+typedef uint8x16_t gape_v128;
+static inline gape_v128 gape_vload(const void *p) { return vld1q_u8((const uint8_t *)p); }
+static inline void gape_vstore(void *p, gape_v128 v) { vst1q_u8((uint8_t *)p, v); }
+static inline gape_v128 gape_vsplat8(uint8_t b) { return vdupq_n_u8(b); }
+#endif
+
+#if defined(__clang__)
+#define GAPE_NO_BUILTIN_MEM __attribute__((no_builtin("memcpy", "memmove", "memset")))
+#else
+#define GAPE_NO_BUILTIN_MEM
+#endif
+
+/* Branchless overlapping SWAR + 4x128-bit SIMD memcpy/memmove/memset for freestanding loaders. */
+GAPE_NO_BUILTIN_MEM
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if (n == 0) return dst;
+    if (n < 4) {
+        d[0] = s[0];
+        d[n >> 1] = s[n >> 1];
+        d[n - 1] = s[n - 1];
+        return dst;
+    }
+    if (n <= 8) {
+        *(gape_u32_ua *)d = *(const gape_u32_ua *)s;
+        *(gape_u32_ua *)(d + n - 4) = *(const gape_u32_ua *)(s + n - 4);
+        return dst;
+    }
+    if (n <= 16) {
+        *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
+        *(gape_u64_ua *)(d + n - 8) = *(const gape_u64_ua *)(s + n - 8);
+        return dst;
+    }
+#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
+    if (n <= 32) {
+        gape_v128 v0 = gape_vload(s);
+        gape_v128 v1 = gape_vload(s + n - 16);
+        gape_vstore(d, v0);
+        gape_vstore(d + n - 16, v1);
+        return dst;
+    }
+    uint8_t *dend = d + n;
+    const uint8_t *send = s + n;
+    while (n >= 64) {
+        gape_v128 v0 = gape_vload(s);
+        gape_v128 v1 = gape_vload(s + 16);
+        gape_v128 v2 = gape_vload(s + 32);
+        gape_v128 v3 = gape_vload(s + 48);
+        gape_vstore(d, v0);
+        gape_vstore(d + 16, v1);
+        gape_vstore(d + 32, v2);
+        gape_vstore(d + 48, v3);
+        d += 64;
+        s += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        gape_vstore(d, gape_vload(s));
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    gape_vstore(dend - 16, gape_vload(send - 16));
+    return dst;
+#else
     while (n >= 8) {
         *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
         d += 8;
@@ -139,12 +212,94 @@ void *memcpy(void *dst, const void *src, size_t n) {
     }
     while (n--) *d++ = *s++;
     return dst;
+#endif
 }
 
+GAPE_NO_BUILTIN_MEM
 void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (d == s || n == 0) return dst;
+    if (n < 4) {
+        uint8_t a = s[0], b = s[n >> 1], c = s[n - 1];
+        d[0] = a;
+        d[n >> 1] = b;
+        d[n - 1] = c;
+        return dst;
+    }
+    if (n <= 8) {
+        uint32_t a = *(const gape_u32_ua *)s;
+        uint32_t b = *(const gape_u32_ua *)(s + n - 4);
+        *(gape_u32_ua *)d = a;
+        *(gape_u32_ua *)(d + n - 4) = b;
+        return dst;
+    }
+    if (n <= 16) {
+        uint64_t a = *(const gape_u64_ua *)s;
+        uint64_t b = *(const gape_u64_ua *)(s + n - 8);
+        *(gape_u64_ua *)d = a;
+        *(gape_u64_ua *)(d + n - 8) = b;
+        return dst;
+    }
+#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
+    if (n <= 32) {
+        gape_v128 v0 = gape_vload(s);
+        gape_v128 v1 = gape_vload(s + n - 16);
+        gape_vstore(d, v0);
+        gape_vstore(d + n - 16, v1);
+        return dst;
+    }
+    if ((uintptr_t)(d - s) >= n) {
+        uint8_t *dend = d + n;
+        const uint8_t *send = s + n;
+        while (n >= 64) {
+            gape_v128 v0 = gape_vload(s);
+            gape_v128 v1 = gape_vload(s + 16);
+            gape_v128 v2 = gape_vload(s + 32);
+            gape_v128 v3 = gape_vload(s + 48);
+            gape_vstore(d, v0);
+            gape_vstore(d + 16, v1);
+            gape_vstore(d + 32, v2);
+            gape_vstore(d + 48, v3);
+            d += 64;
+            s += 64;
+            n -= 64;
+        }
+        while (n >= 16) {
+            gape_vstore(d, gape_vload(s));
+            d += 16;
+            s += 16;
+            n -= 16;
+        }
+        gape_vstore(dend - 16, gape_vload(send - 16));
+        return dst;
+    }
+    uint8_t *dstart = d;
+    const uint8_t *sstart = s;
+    d += n;
+    s += n;
+    while (n >= 64) {
+        d -= 64;
+        s -= 64;
+        gape_v128 v3 = gape_vload(s + 48);
+        gape_v128 v2 = gape_vload(s + 32);
+        gape_v128 v1 = gape_vload(s + 16);
+        gape_v128 v0 = gape_vload(s);
+        gape_vstore(d + 48, v3);
+        gape_vstore(d + 32, v2);
+        gape_vstore(d + 16, v1);
+        gape_vstore(d, v0);
+        n -= 64;
+    }
+    while (n >= 16) {
+        d -= 16;
+        s -= 16;
+        gape_vstore(d, gape_vload(s));
+        n -= 16;
+    }
+    gape_vstore(dstart, gape_vload(sstart));
+    return dst;
+#else
     if (d < s) {
         while (n >= 8) {
             *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
@@ -165,12 +320,55 @@ void *memmove(void *dst, const void *src, size_t n) {
         while (n--) *--d = *--s;
     }
     return dst;
+#endif
 }
 
+GAPE_NO_BUILTIN_MEM
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;
+    if (n == 0) return dst;
+    if (n < 4) {
+        d[0] = b;
+        d[n >> 1] = b;
+        d[n - 1] = b;
+        return dst;
+    }
     uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+    if (n <= 8) {
+        *(gape_u32_ua *)d = (uint32_t)w;
+        *(gape_u32_ua *)(d + n - 4) = (uint32_t)w;
+        return dst;
+    }
+    if (n <= 16) {
+        *(gape_u64_ua *)d = w;
+        *(gape_u64_ua *)(d + n - 8) = w;
+        return dst;
+    }
+#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
+    gape_v128 v = gape_vsplat8(b);
+    if (n <= 32) {
+        gape_vstore(d, v);
+        gape_vstore(d + n - 16, v);
+        return dst;
+    }
+    uint8_t *dend = d + n;
+    while (n >= 64) {
+        gape_vstore(d, v);
+        gape_vstore(d + 16, v);
+        gape_vstore(d + 32, v);
+        gape_vstore(d + 48, v);
+        d += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        gape_vstore(d, v);
+        d += 16;
+        n -= 16;
+    }
+    gape_vstore(dend - 16, v);
+    return dst;
+#else
     while (n >= 8) {
         *(gape_u64_ua *)d = w;
         d += 8;
@@ -178,6 +376,7 @@ void *memset(void *dst, int c, size_t n) {
     }
     while (n--) *d++ = b;
     return dst;
+#endif
 }
 
 void *malloc(size_t n) { (void)n; return 0; }

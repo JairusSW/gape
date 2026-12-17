@@ -51,7 +51,6 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_NO_UNUSED_FUNCTIONS 1
 #define ZSTD_LEGACY_SUPPORT 0
-#define HUF_FORCE_DECOMPRESS_X1 1
 #define ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT 1
 #define ZSTD_DISABLE_ASM 1
 #define NDEBUG 1
@@ -692,6 +691,8 @@ static void jump_unixthread_x86_64(uintptr_t entry, int argc, char **vec, size_t
  * directly into an anonymous mmap buffer of size e->raw.
  * Returns MAP_FAILED on error.
  */
+static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
+
 static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e) {
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return MAP_FAILED;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return MAP_FAILED;
@@ -700,14 +701,8 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
     if (file_map == MAP_FAILED) return MAP_FAILED;
     const uint8_t *fbytes = (const uint8_t *)file_map;
 
-    void *dctx_mem = mmap(NULL, 262144, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (dctx_mem == MAP_FAILED) {
-        munmap(file_map, (size_t)file_size);
-        return MAP_FAILED;
-    }
-    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(dctx_mem, 262144);
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
     if (!dctx) {
-        munmap(dctx_mem, 262144);
         munmap(file_map, (size_t)file_size);
         return MAP_FAILED;
     }
@@ -725,14 +720,12 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
         } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
             void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (dm == MAP_FAILED) {
-                munmap(dctx_mem, 262144);
                 munmap(file_map, (size_t)file_size);
                 return MAP_FAILED;
             }
             size_t dn = ZSTD_decompressDCtx(dctx, dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
             if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
                 munmap(dm, (size_t)e->draw);
-                munmap(dctx_mem, 262144);
                 munmap(file_map, (size_t)file_size);
                 return MAP_FAILED;
             }
@@ -741,7 +734,6 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
             dict_ptr = dict_alloc;
             dict_len = dict_alloc_len;
         } else {
-            munmap(dctx_mem, 262144);
             munmap(file_map, (size_t)file_size);
             return MAP_FAILED;
         }
@@ -750,7 +742,6 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
     void *out = mmap(NULL, (size_t)e->raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (out == MAP_FAILED) {
         if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
-        munmap(dctx_mem, 262144);
         munmap(file_map, (size_t)file_size);
         return MAP_FAILED;
     }
@@ -764,7 +755,6 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
     }
 
     if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
-    munmap(dctx_mem, 262144);
     munmap(file_map, (size_t)file_size);
 
     if (ZSTD_isError(rn) || rn != (size_t)e->raw) {

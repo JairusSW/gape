@@ -20,7 +20,7 @@ import (
 
 // LoaderVersion identifies the on-disk cache filename (.gape-ldr-<version>)
 // shared across all gape executables on a host.
-const LoaderVersion = "1"
+const LoaderVersion = "2"
 
 // Embedded native fast-loaders (gzip-compressed to minimize APE overhead;
 // decompressed once per host into ~/.cache/gape/.gape-ldr-<ver>).

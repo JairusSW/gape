@@ -633,7 +633,7 @@ func zstdBytes(src []byte, rawDict []byte) ([]byte, error) {
 	return enc.EncodeAll(src, make([]byte, 0, len(src)/2)), nil
 }
 
-func decompressZstd(src []byte, rawDict []byte) ([]byte, error) {
+func decompressZstd(src []byte, rawDict []byte, sizeHint int64) ([]byte, error) {
 	opts := []zstd.DOption{
 		zstd.WithDecoderMaxWindow(128 << 20),
 		zstd.WithDecoderConcurrency(1),
@@ -646,7 +646,11 @@ func decompressZstd(src []byte, rawDict []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer dec.Close()
-	return dec.DecodeAll(src, nil)
+	var dst []byte
+	if sizeHint > 0 && sizeHint <= (256<<20) {
+		dst = make([]byte, 0, sizeHint)
+	}
+	return dec.DecodeAll(src, dst)
 }
 
 func decompressEntry(apeData []byte, entry ManifestEntry) ([]byte, error) {
@@ -682,7 +686,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map
 					dict = cached
 				} else {
 					var err error
-					dict, err = decompressZstd(dslice, nil)
+					dict, err = decompressZstd(dslice, nil, entry.DictUncompressedSize)
 					if err != nil {
 						return nil, fmt.Errorf("decompress base dictionary for %s/%s: %w", entry.OS, entry.Arch, err)
 					}
@@ -694,7 +698,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map
 				dict = dslice
 			}
 		}
-		return decompressZstd(slice, dict)
+		return decompressZstd(slice, dict, entry.UncompressedSize)
 	default:
 		return nil, fmt.Errorf("unsupported compression %q", entry.Compression)
 	}

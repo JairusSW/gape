@@ -38,7 +38,6 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_NO_UNUSED_FUNCTIONS 1
 #define ZSTD_LEGACY_SUPPORT 0
-#define HUF_FORCE_DECOMPRESS_X1 1
 #define ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT 1
 #define ZSTD_DISABLE_ASM 1
 #define NDEBUG 1
@@ -310,6 +309,8 @@ static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t s
  * Decompress a Zstd entry (with optional raw or Zstd-compressed base dictionary)
  * into a freshly mmap'd anonymous buffer of size e->raw. Returns NULL on error.
  */
+static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
+
 static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e) {
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return 0;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return 0;
@@ -318,14 +319,8 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
     if (!mmap_ok(fmap)) return 0;
     const uint8_t *fbytes = (const uint8_t *)(uintptr_t)fmap;
 
-    long dctx_map = sys6(SYS_mmap, 0, 262144, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!mmap_ok(dctx_map)) {
-        sys2(SYS_munmap, fmap, (long)file_size);
-        return 0;
-    }
-    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx((void *)(uintptr_t)dctx_map, 262144);
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
     if (!dctx) {
-        sys2(SYS_munmap, dctx_map, 262144);
         sys2(SYS_munmap, fmap, (long)file_size);
         return 0;
     }
@@ -343,14 +338,12 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
         } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
             dict_map = sys6(SYS_mmap, 0, (long)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (!mmap_ok(dict_map)) {
-                sys2(SYS_munmap, dctx_map, 262144);
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
             }
             size_t dn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)dict_map, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
             if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
                 sys2(SYS_munmap, dict_map, (long)e->draw);
-                sys2(SYS_munmap, dctx_map, 262144);
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
             }
@@ -358,7 +351,6 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
             dict_ptr = (const uint8_t *)(uintptr_t)dict_map;
             dict_len = dict_map_len;
         } else {
-            sys2(SYS_munmap, dctx_map, 262144);
             sys2(SYS_munmap, fmap, (long)file_size);
             return 0;
         }
@@ -367,7 +359,6 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
     long out = sys6(SYS_mmap, 0, (long)e->raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!mmap_ok(out)) {
         if (dict_map_len) sys2(SYS_munmap, dict_map, (long)dict_map_len);
-        sys2(SYS_munmap, dctx_map, 262144);
         sys2(SYS_munmap, fmap, (long)file_size);
         return 0;
     }
@@ -381,7 +372,6 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
     }
 
     if (dict_map_len) sys2(SYS_munmap, dict_map, (long)dict_map_len);
-    sys2(SYS_munmap, dctx_map, 262144);
     sys2(SYS_munmap, fmap, (long)file_size);
 
     if (ZSTD_isError(rn) || rn != (size_t)e->raw) {

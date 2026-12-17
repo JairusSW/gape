@@ -12,7 +12,7 @@
 
 .PHONY: all darwin linux freebsd clean
 
-FREESTANDING_CFLAGS = -Oz -ffreestanding -fno-builtin -nostdlib -static \
+FREESTANDING_CFLAGS = -O3 -ffreestanding -nostdlib -static \
 	-fno-stack-protector -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=4096,--image-base=0x70000000
@@ -23,10 +23,10 @@ darwin: ../ape/loaders/darwin_universal.bin.gz
 
 ../ape/loaders/darwin_universal.bin.gz: loader_darwin.c gape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
-	clang -arch arm64 -Oz -mmacosx-version-min=11.0 -Wall -Wextra -Wl,-dead_strip -o ../ape/loaders/.darwin_arm64.bin loader_darwin.c
+	clang -arch arm64 -O3 -mmacosx-version-min=11.0 -Wall -Wextra -Wl,-dead_strip -o ../ape/loaders/.darwin_arm64.bin loader_darwin.c
 	strip -x ../ape/loaders/.darwin_arm64.bin
 	codesign -s - --force ../ape/loaders/.darwin_arm64.bin
-	clang -arch x86_64 -Oz -mmacosx-version-min=11.0 -Wall -Wextra -Wl,-dead_strip -o ../ape/loaders/.darwin_amd64.bin loader_darwin.c
+	clang -arch x86_64 -O3 -mmacosx-version-min=11.0 -Wall -Wextra -Wl,-dead_strip -o ../ape/loaders/.darwin_amd64.bin loader_darwin.c
 	strip -x ../ape/loaders/.darwin_amd64.bin
 	codesign -s - --force ../ape/loaders/.darwin_amd64.bin
 	lipo -create ../ape/loaders/.darwin_arm64.bin ../ape/loaders/.darwin_amd64.bin -output ../ape/loaders/.darwin_universal.bin
