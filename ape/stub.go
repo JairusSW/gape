@@ -42,9 +42,10 @@ type stubConfig struct {
 	enableBIOS   bool
 	biosCode     []byte
 	biosMessage  string
-	compression  Compression
-	controlFlags bool
-	entries      []stubEntry
+	compression    Compression
+	controlFlags   bool
+	autoAssimilate bool
+	entries        []stubEntry
 }
 
 func makeStubEntries(prepared []preparedUnixPayload) []stubEntry {
@@ -251,7 +252,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// the shared native fast-loader ($L = $c/.gape-ldr-1) without even forking `uname`.
 	// Omitted for pure gzip builds so cold gzip binaries never hit exec-then-125 when a
 	// shared loader is already installed on the host.
-	b.WriteString("s=$0\ncase $s in */*);; *) s=$(command -v -- \"$s\" 2>/dev/null)||s=$0;; esac\n")
+	b.WriteString("s=$0\ncase $s in */*);; *) s=$(command -v -- \"$s\" 2>/dev/null)||s=./$s;; esac\n")
 	b.WriteString("c=${GAPE_CACHE_DIR:-}\n")
 	b.WriteString("[ -n \"$c\" ]||{ [ -n \"${XDG_CACHE_HOME:-}\" ]&&c=$XDG_CACHE_HOME/gape||c=${HOME:+$HOME/.cache/gape};}\n")
 	if cfg.controlFlags {
@@ -259,7 +260,14 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	}
 	if cfg.compression != CompressionGzip {
 		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
-		if cfg.controlFlags {
+		if cfg.autoAssimilate {
+			autoFast := `[ -z "${GAPE_NO_ASSIMILATE:-}" ]&&[ -w "$s" ]&&{ a="$s.gape.$$";"$L" --gape-assimilate "$s" "$a" 2>/dev/null&&mv -f "$a" "$s" 2>/dev/null&&exec "$s" "$@";rm -f "$a" 2>/dev/null;};`
+			if cfg.controlFlags {
+				fmt.Fprintf(&b, "if [ -n \"$c\" ]&&[ -x \"$L\" ];then case $f in --assimilate|--gape-info);; *) %sexec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";; esac;fi\n", autoFast)
+			} else {
+				fmt.Fprintf(&b, "if [ -n \"$c\" ]&&[ -x \"$L\" ];then %sexec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";fi\n", autoFast)
+			}
+		} else if cfg.controlFlags {
 			b.WriteString("if [ -n \"$c\" ]&&[ -x \"$L\" ];then case $f in --assimilate|--gape-info);; *) exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";; esac;fi\n")
 		} else {
 			b.WriteString("[ -n \"$c\" ]&&[ -x \"$L\" ]&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
@@ -377,9 +385,9 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		b.WriteString("if [ -n \"$lo\" ]&&[ ! -x \"$L\" ];then lp=$c/.l.$$;_d \"$lo\" \"$ll\" 2>/dev/null|gzip -dc>\"$lp\"&&chmod 755 \"$lp\"&&mv -f \"$lp\" \"$L\"||rm -f \"$lp\";fi\n")
 	}
 
-	// Optional --assimilate: replace self in-place with native executable.
-	if cfg.controlFlags {
-		b.WriteString("if [ \"$f\" = --assimilate ];then a=\"$s.gape.$$\";")
+	// Optional --assimilate and/or --auto-assimilate: replace self in-place with native executable.
+	if cfg.controlFlags || cfg.autoAssimilate {
+		b.WriteString("_a(){ a=\"$s.gape.$$\";")
 		if hasAnyLoader && hasNonZstd {
 			b.WriteString("if [ \"$cz\" = 2 ]&&[ -x \"$L\" ];then \"$L\" --gape-assimilate \"$s\" \"$a\";else _x \"$a\";fi")
 		} else if hasAnyLoader {
@@ -387,7 +395,13 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		} else {
 			b.WriteString("_x \"$a\"")
 		}
-		b.WriteString("&&mv -f \"$a\" \"$s\"&&exit 0;rm -f \"$a\";exit 1;fi\n")
+		b.WriteString("&&mv -f \"$a\" \"$s\"&&return 0;rm -f \"$a\";return 1;}\n")
+		if cfg.controlFlags {
+			b.WriteString("[ \"$f\" = --assimilate ]&&{ _a&&exit 0||exit 1;}\n")
+		}
+		if cfg.autoAssimilate {
+			b.WriteString("[ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ]&&_a 2>/dev/null&&exec \"$s\" \"$@\"\n")
+		}
 	}
 
 	if hasAnyLoader {

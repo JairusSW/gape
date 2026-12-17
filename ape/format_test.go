@@ -365,3 +365,168 @@ func TestVerifyDetectsTamperingAndTruncation(t *testing.T) {
 		t.Fatal("expected Verify to reject garbage file")
 	}
 }
+
+func TestAutoAssimilateExecutionAndHeaderBudget(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not found")
+	}
+	dir := t.TempDir()
+	src := `package main
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/autotest\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build Windows PE to verify AutoAssimilate + BIOS + all 7 OSes still fits in SizeOfHeaders <= 0x1000.
+	winExe := filepath.Join(dir, "win.exe")
+	wcmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", winExe, ".")
+	wcmd.Dir = dir
+	wcmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := wcmd.CombinedOutput(); err != nil {
+		t.Fatalf("build windows/amd64: %v\n%s", err, out)
+	}
+	winBytes, err := os.ReadFile(winExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	budgetPath := filepath.Join(dir, "all7-auto.com")
+	budgetPayloads := []Payload{
+		{OS: "windows", Arch: "amd64", Data: winBytes},
+		{OS: "linux", Arch: "amd64", Data: []byte("\x7fELF-linux-amd64")},
+		{OS: "linux", Arch: "arm64", Data: []byte("\x7fELF-linux-arm64")},
+		{OS: "darwin", Arch: "amd64", Data: []byte("\xcf\xfa\xed\xfe-darwin-amd64")},
+		{OS: "darwin", Arch: "arm64", Data: []byte("\xcf\xfa\xed\xfe-darwin-arm64")},
+		{OS: "freebsd", Arch: "amd64", Data: []byte("\x7fELF-freebsd-amd64")},
+		{OS: "freebsd", Arch: "arm64", Data: []byte("\x7fELF-freebsd-arm64")},
+		{OS: "openbsd", Arch: "amd64", Data: []byte("\x7fELF-openbsd-amd64")},
+		{OS: "openbsd", Arch: "arm64", Data: []byte("\x7fELF-openbsd-arm64")},
+		{OS: "netbsd", Arch: "amd64", Data: []byte("\x7fELF-netbsd-amd64")},
+		{OS: "netbsd", Arch: "arm64", Data: []byte("\x7fELF-netbsd-arm64")},
+	}
+	m, err := PackToFile(budgetPath, budgetPayloads, Options{BIOS: true, AutoAssimilate: true})
+	if err != nil {
+		t.Fatalf("PackToFile AutoAssimilate + BIOS + all 7 OSes: %v", err)
+	}
+	if !m.AutoAssimilate {
+		t.Fatal("expected manifest.AutoAssimilate=true")
+	}
+	if _, err := Verify(budgetPath); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	pf, err := pe.Open(budgetPath)
+	if err != nil {
+		t.Fatalf("pe.Open: %v", err)
+	}
+	defer pf.Close()
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// Build native host binary and test actual auto-assimilation across compression modes.
+	hostBin := filepath.Join(dir, "host.bin")
+	hcmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", hostBin, ".")
+	hcmd.Dir = dir
+	hcmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := hcmd.CombinedOutput(); err != nil {
+		t.Fatalf("build host: %v\n%s", err, out)
+	}
+	hostBytes, err := os.ReadFile(hostBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, comp := range []Compression{CompressionZstd, CompressionGzip, CompressionNone} {
+		t.Run(string(comp), func(t *testing.T) {
+			subDir := t.TempDir()
+			cacheDir := filepath.Join(subDir, "cache")
+			appPath := filepath.Join(subDir, "app.com")
+			_, err := PackToFile(appPath, []Payload{
+				{OS: "windows", Arch: "amd64", Data: winBytes},
+				{OS: runtime.GOOS, Arch: runtime.GOARCH, Data: hostBytes},
+			}, Options{Compression: comp, AutoAssimilate: true})
+			if err != nil {
+				t.Fatalf("PackToFile(%s): %v", comp, err)
+			}
+
+			env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+
+			// 1. --gape-info must NOT assimilate.
+			infoCmd := exec.Command(appPath, "--gape-info")
+			infoCmd.Env = env
+			if out, err := infoCmd.CombinedOutput(); err != nil {
+				t.Fatalf("--gape-info: %v\n%s", err, out)
+			}
+			head, err := os.ReadFile(appPath)
+			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
+				t.Fatalf("expected APE prefix preserved after --gape-info")
+			}
+
+			// 2. GAPE_NO_ASSIMILATE=1 must run normally without assimilating.
+			noAssimCmd := exec.Command(appPath, "opt-out")
+			noAssimCmd.Env = append(env, "GAPE_NO_ASSIMILATE=1")
+			out, err := noAssimCmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:opt-out" {
+				t.Fatalf("GAPE_NO_ASSIMILATE run = %q, %v", out, err)
+			}
+			head, err = os.ReadFile(appPath)
+			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
+				t.Fatalf("expected APE prefix preserved with GAPE_NO_ASSIMILATE=1")
+			}
+
+			// 3. Read-only file (0555) must run normally without assimilating.
+			if err := os.Chmod(appPath, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			roCmd := exec.Command(appPath, "readonly")
+			roCmd.Env = env
+			out, err = roCmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:readonly" {
+				t.Fatalf("readonly run = %q, %v", out, err)
+			}
+			head, err = os.ReadFile(appPath)
+			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
+				t.Fatalf("expected APE prefix preserved when file is read-only")
+			}
+
+			// 4. Writable normal run must auto-assimilate and execute with args.
+			if err := os.Chmod(appPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			run1 := exec.Command(appPath, "first", "run")
+			run1.Env = env
+			out, err = run1.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:first,run" {
+				t.Fatalf("first writable run = %q, %v", out, err)
+			}
+			after, err := os.ReadFile(appPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.HasPrefix(after, []byte("MZqHpF='")) {
+				t.Fatalf("expected file to be assimilated to native binary, still has APE prefix")
+			}
+			if !bytes.Equal(after, hostBytes) {
+				t.Fatalf("assimilated binary bytes (%d) do not match native host binary (%d)", len(after), len(hostBytes))
+			}
+
+			// 5. Subsequent run executes natively with 0ms wrapper overhead.
+			run2 := exec.Command(appPath, "second", "run")
+			run2.Env = env
+			out, err = run2.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:second,run" {
+				t.Fatalf("second native run = %q, %v", out, err)
+			}
+		})
+	}
+}

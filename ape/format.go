@@ -113,6 +113,11 @@ type Options struct {
 	// NoControlFlags disables the --assimilate and --gape-info bootstrapper flags
 	// so every argument is always forwarded verbatim to the Go binary.
 	NoControlFlags bool
+	// AutoAssimilate causes the Unix bootstrapper to atomically replace the APE
+	// file in-place with the host's native executable on first run (when writable
+	// and GAPE_NO_ASSIMILATE is unset), giving 0ms native startup on subsequent
+	// invocations. Falls back transparently to normal APE execution if read-only.
+	AutoAssimilate bool
 	// NoLoader disables embedding the tiny native fast-loader (falling back to pure POSIX shell extraction).
 	NoLoader bool
 	// BIOS embeds a bootable 16-bit x86 Master Boot Record (sector 0, 0x55AA)
@@ -153,9 +158,10 @@ type Manifest struct {
 	HasBIOS      bool              `json:"has_bios,omitempty"`
 	PEOffset     uint32            `json:"pe_offset,omitempty"`
 	PESize       int64             `json:"pe_size,omitempty"`
-	Compression  Compression       `json:"compression"`
-	ControlFlags bool              `json:"control_flags"`
-	Entries      []ManifestEntry   `json:"entries"`
+	Compression    Compression       `json:"compression"`
+	ControlFlags   bool              `json:"control_flags"`
+	AutoAssimilate bool              `json:"auto_assimilate,omitempty"`
+	Entries        []ManifestEntry   `json:"entries"`
 	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
@@ -340,9 +346,10 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		enableBIOS:   enableBIOS,
 		biosCode:     biosCode,
 		biosMessage:  opts.BIOSMessage,
-		compression:  comp,
-		controlFlags: controlFlags,
-		entries:      makeStubEntries(prepared),
+		compression:    comp,
+		controlFlags:   controlFlags,
+		autoAssimilate: opts.AutoAssimilate,
+		entries:        makeStubEntries(prepared),
 	}
 	stubPass1, err := renderStub(stubSpec)
 	if err != nil {
@@ -379,9 +386,10 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		HasBIOS:      enableBIOS,
 		PEOffset:     peOffset,
 		PESize:       peSize,
-		Compression:  comp,
-		ControlFlags: controlFlags,
-		Metadata:     cloneStringMap(opts.Metadata),
+		Compression:    comp,
+		ControlFlags:   controlFlags,
+		AutoAssimilate: opts.AutoAssimilate,
+		Metadata:       cloneStringMap(opts.Metadata),
 	}
 
 	if enableBIOS {
