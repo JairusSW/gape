@@ -647,6 +647,11 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
     long n = sys4(SYS_pread64, sfd, (long)hdr, sizeof(hdr), 0);
     if (n <= 0) sys1(SYS_exit_group, 125);
 
+    if (arg_shift == 1 && gape_auto_assimilate(hdr, (size_t)n)) {
+        sys1(SYS_close, sfd);
+        exec_via_sh(argv, envp);
+    }
+
     struct gape_entry e;
     if (gape_parse_entry_key(hdr, (size_t)n, TARGET_KEY, &e) != 0) {
         if (arg_shift == 1) {

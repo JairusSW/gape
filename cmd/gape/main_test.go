@@ -79,13 +79,16 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		}
 	}
 
-	// Test pack subcommand using extracted binary + fake unix binary.
-	fakeLinux := filepath.Join(dir, "fake-linux")
-	if err := os.WriteFile(fakeLinux, []byte("\x7fELF-packed"), 0o755); err != nil {
+	// Exercise pack with real executables and reject an incorrect target.
+	linux := filepath.Join(dir, "extracted-linux")
+	if err := run([]string{"extract", outPath, "linux/amd64", "-o", linux}); err != nil {
 		t.Fatal(err)
 	}
+	if err := run([]string{"pack", "-o", filepath.Join(dir, "wrong.com"), "--target", "linux/arm64=" + linux}); err == nil {
+		t.Fatal("pack accepted an amd64 executable as arm64")
+	}
 	packed := filepath.Join(dir, "packed.com")
-	if err := run([]string{"pack", "--auto-assimilate", "-o", packed, "--windows-amd64", extracted, "--target", "linux/amd64=" + fakeLinux}); err != nil {
+	if err := run([]string{"pack", "--auto-assimilate", "-o", packed, "--windows-amd64", extracted, "--target", "linux/amd64=" + linux}); err != nil {
 		t.Fatalf("gape pack: %v", err)
 	}
 	if err := run([]string{"verify", packed}); err != nil {
@@ -93,6 +96,27 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 	}
 	if err := run([]string{"inspect", packed}); err != nil {
 		t.Fatalf("gape inspect packed: %v", err)
+	}
+
+	flagsOut := filepath.Join(dir, "flags.com")
+	if err := run([]string{"build", "-C", dir, "--targets", "linux/amd64", "-o", flagsOut, "."}); err != nil {
+		t.Fatalf("build -C: %v", err)
+	}
+	dryOut := filepath.Join(dir, "dry.com")
+	if err := run([]string{"build", "-n", "--targets", "linux/amd64", "-o", dryOut, "."}); err != nil {
+		t.Fatalf("build -n: %v", err)
+	}
+	if _, err := os.Stat(dryOut); !os.IsNotExist(err) {
+		t.Fatalf("dry-run output: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lib", "lib.go"), []byte("package lib\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"build", "--targets", "linux/amd64", "-o", filepath.Join(dir, "lib.com"), "./lib"}); err == nil {
+		t.Fatal("build accepted a library archive")
 	}
 
 	if runtime.GOOS != "windows" {

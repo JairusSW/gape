@@ -21,7 +21,7 @@ import (
 
 func TestPackUnixOnlyAndVerify(t *testing.T) {
 	p1 := Payload{OS: "linux", Arch: "amd64", Data: []byte("\x7fELF-fake-linux-amd64-payload")}
-	p2 := Payload{OS: "darwin", Arch: "arm64", Data: []byte("\xcf\xfa\xed\xfe-fake-darwin-arm64-payload")}
+	p2 := Payload{OS: "darwin", Arch: "arm64", Data: []byte("fake-darwin-arm64-payload")}
 
 	for _, comp := range []Compression{CompressionZstd, CompressionGzip, CompressionNone} {
 		t.Run("compress_"+string(comp), func(t *testing.T) {
@@ -144,6 +144,18 @@ func main() { fmt.Println("pe-ok") }
 	}
 	if _, err := Verify(outPath); err != nil {
 		t.Fatalf("Verify: %v", err)
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !manifest.PEFileChecksum || verifyPEChecksum(raw, manifest.PEOffset) != nil {
+		t.Fatal("PE checksum does not cover the entire APE")
+	}
+	extracted, err := Extract(outPath, Target{OS: "windows", Arch: "amd64"})
+	if err != nil || verifyPEChecksum(extracted, manifest.PEOffset) != nil {
+		t.Fatalf("extracted PE has invalid checksum: %v", err)
 	}
 
 	// Open the entire .com file directly with Go's debug/pe parser.
@@ -276,9 +288,9 @@ func TestPackWithBIOSMBRAndAllSevenOSes(t *testing.T) {
 
 func TestPackDeterministic(t *testing.T) {
 	payloads := []Payload{
-		{OS: "linux", Arch: "amd64", Data: bytes.Repeat([]byte("\x7fELF-linux-amd64-code"), 512)},
-		{OS: "darwin", Arch: "arm64", Data: bytes.Repeat([]byte("\xcf\xfa\xed\xfe-darwin-arm64-code"), 512)},
-		{OS: "linux", Arch: "arm64", Data: bytes.Repeat([]byte("\xcf\xfa\xed\xfe-darwin-arm64-code"), 510)},
+		{OS: "linux", Arch: "amd64", Data: bytes.Repeat([]byte("linux-amd64-code"), 512)},
+		{OS: "darwin", Arch: "arm64", Data: bytes.Repeat([]byte("darwin-arm64-code"), 512)},
+		{OS: "linux", Arch: "arm64", Data: bytes.Repeat([]byte("darwin-arm64-code"), 510)},
 	}
 	for _, comp := range []Compression{CompressionZstd, CompressionGzip, CompressionNone} {
 		t.Run(string(comp), func(t *testing.T) {
@@ -329,6 +341,12 @@ func TestExtraAssetValidation(t *testing.T) {
 	}}); err == nil {
 		t.Fatal("expected error for duplicate extra asset path")
 	}
+	for _, paths := range [][2]string{{"node", "node/leaf"}, {"node/leaf", "node"}} {
+		if _, _, err := Pack(base, Options{ExtraAssets: []Asset{{Path: paths[0]}, {Path: paths[1]}}}); err == nil {
+			t.Fatalf("expected file and directory collision error for %v", paths)
+		}
+	}
+
 }
 
 func TestVerifyDetectsTamperingAndTruncation(t *testing.T) {
@@ -435,7 +453,9 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 		{OS: "netbsd", Arch: "amd64", Data: []byte("\x7fELF-netbsd-amd64")},
 		{OS: "netbsd", Arch: "arm64", Data: []byte("\x7fELF-netbsd-arm64")},
 	}
-	m, err := PackToFile(budgetPath, budgetPayloads, Options{BIOS: true, AutoAssimilate: true})
+	m, err := PackToFile(budgetPath, budgetPayloads, Options{BIOS: true, AutoAssimilate: true,
+		ExtraAssets: []Asset{{Path: "asset.txt", Data: []byte("keep")}},
+	})
 	if err != nil {
 		t.Fatalf("PackToFile AutoAssimilate + BIOS + all 7 OSes: %v", err)
 	}

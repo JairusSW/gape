@@ -125,7 +125,9 @@ type Options struct {
 	// in the polyglot header alongside Windows PE and POSIX shell headers.
 	BIOS bool
 	// BIOSCode optionally supplies custom 16-bit x86 real-mode boot code (up to
-	// 434 bytes loaded at 0x0000:0x7C4C, or a 512-byte MBR image). Implies BIOS=true.
+	// 434 bytes at linear address 0x7C4C, or the body of a 512-byte MBR).
+	// The MZ prefix consumes DX and advances SP before entering the custom body.
+	// Implies BIOS=true.
 	BIOSCode []byte
 	// BIOSMessage overrides the message printed by the built-in BIOS boot stub.
 	BIOSMessage string
@@ -354,9 +356,9 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		enableBIOS:     enableBIOS,
 		biosCode:       biosCode,
 		biosMessage:    opts.BIOSMessage,
-		compression:    comp,
 		controlFlags:   controlFlags,
 		autoAssimilate: opts.AutoAssimilate,
+		preserveAssets: len(opts.ExtraAssets) > 0 && len(prepared) > 0 && (controlFlags || opts.AutoAssimilate),
 		entries:        makeStubEntries(prepared),
 	}
 	stubPass1, err := renderStub(stubSpec)
@@ -431,7 +433,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 
 	var outBuf bytes.Buffer
 	outBuf.Write(prefix)
-	if err := appendZipOverlay(&outBuf, int64(len(prefix)), prepared, loaders, manifest, opts.ExtraAssets); err != nil {
+	if err := appendZipOverlay(&outBuf, int64(len(prefix)), prepared, loaders, manifest, opts.ExtraAssets, &stubSpec); err != nil {
 		return nil, nil, fmt.Errorf("ape: build zip overlay: %w", err)
 	}
 
@@ -935,7 +937,7 @@ func Verify(path string) (*Manifest, error) {
 	}
 	// Verify integrity (CRC32 + deflate stream) of all extra bundled assets in the PKZIP overlay.
 	for _, zf := range zr.File {
-		if zf.Name == ManifestZipPath || strings.HasPrefix(zf.Name, ".gape/") {
+		if zf.Name != ".gape/assets.zip" && (zf.Name == ManifestZipPath || strings.HasPrefix(zf.Name, ".gape/")) {
 			continue
 		}
 		rc, err := zf.Open()

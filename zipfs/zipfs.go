@@ -21,8 +21,9 @@ import (
 
 // Captured at package init before user code can call os.Chdir.
 var (
-	initExePath  string
-	initArg0Path string
+	initExePath    string
+	initArg0Path   string
+	initSourcePath string
 )
 
 func init() {
@@ -49,6 +50,16 @@ func init() {
 			}
 		}
 	}
+	// A plain POSIX shell cannot set argv[0]. The bootstrap supplies the path
+	// of the APE and the extracted executable it launched.
+	if cached := os.Getenv("GAPE_PAYLOAD"); cached != "" {
+		if abs, err := filepath.Abs(cached); err == nil && (abs == initExePath || abs == initArg0Path) {
+			if source := os.Getenv("GAPE_SOURCE"); source != "" {
+				initSourcePath, _ = filepath.Abs(source)
+			}
+		}
+	}
+
 }
 
 // FS wraps a zip.ReadCloser opened on an executable's PKZIP overlay.
@@ -130,6 +141,7 @@ func candidateSelfPaths() []string {
 			out = append(out, p)
 		}
 	}
+	add(initSourcePath)
 	add(initExePath)
 	add(initArg0Path)
 	if exe, err := os.Executable(); err == nil {

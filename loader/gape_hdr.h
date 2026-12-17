@@ -88,6 +88,14 @@ static inline int gape_memeq(const char *a, const char *b, size_t n) {
     return 1;
 }
 
+static inline int gape_auto_assimilate(const char *hdr, size_t n) {
+    const char marker[] = "\n#a:1\n";
+    for (size_t i = 0; i + sizeof(marker) - 1 <= n; i++) {
+        if (gape_memeq(hdr + i, marker, sizeof(marker) - 1)) return 1;
+    }
+    return 0;
+}
+
 /*
  * Parse a #z:<os>/<arch> metadata line for exact prefix key (e.g. "#z:linux/amd64 ").
  * Returns 0 on success, -1 if not found or malformed.

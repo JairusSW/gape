@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/JairusSW/gape"
+	"github.com/JairusSW/gape/ape"
 )
 
 func TestRootAPIEndToEndChdirSpacesAndConcurrency(t *testing.T) {
@@ -35,11 +36,20 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 
 	"github.com/JairusSW/gape/zipfs"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "reexec" {
+		exe, err := os.Executable()
+		if err != nil { panic(err) }
+		out, err := exec.Command(exe, "child").CombinedOutput()
+		fmt.Print(string(out))
+		if err != nil { panic(err) }
+		return
+	}
 	// Change working directory before calling zipfs.Open() to verify Chdir immunity.
 	if err := os.Chdir(os.TempDir()); err != nil {
 		fmt.Fprintf(os.Stderr, "chdir: %v\n", err)
@@ -158,6 +168,68 @@ func main() {
 			}
 		}
 	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		target := runtime.GOOS + "/" + runtime.GOARCH
+		native, err := gape.Extract(outPath, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cacheDir := t.TempDir()
+		loader, err := ape.InstallHostLoader(cacheDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			mode     ape.Compression
+			noLoader bool
+			auto     bool
+		}{
+			{"portable", ape.CompressionZstd, true, false},
+			{"gzip", ape.CompressionGzip, false, false},
+			{"auto-zstd", ape.CompressionZstd, false, true},
+			{"auto-direct", ape.CompressionZstd, false, true},
+			{"auto-none", ape.CompressionNone, false, true},
+			{"auto-gzip", ape.CompressionGzip, false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.name == "auto-direct" && runtime.GOOS != "linux" {
+					t.Skip("Linux direct loader")
+				}
+				app := filepath.Join(t.TempDir(), "with assets.com")
+				_, err := ape.PackToFile(app, []ape.Payload{{OS: runtime.GOOS, Arch: runtime.GOARCH, Data: native}}, ape.Options{
+					Compression: tc.mode, NoLoader: tc.noLoader, AutoAssimilate: tc.auto,
+					ExtraAssets: []ape.Asset{{Path: "assets/msg.txt", Data: []byte("from-zipfs")}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				launcher := "/bin/sh"
+				if tc.name == "auto-direct" {
+					launcher = loader
+				}
+				cmd := exec.Command(launcher, app, "first")
+				cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir, "GAPE_NO_ASSIMILATE=")
+				if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[first]" {
+					t.Fatalf("first launch: %v, %s", err, out)
+				}
+				if tc.name == "portable" {
+					cmd := exec.Command("/bin/sh", app, "reexec")
+					cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+					if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[child]" {
+						t.Fatalf("native self-reexec: %v, %s", err, out)
+					}
+				}
+
+				if tc.auto {
+					if out, err := exec.Command(app, "second").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[second]" {
+						t.Fatalf("native launch: %v, %s", err, out)
+					}
+				}
+			})
+		}
+	}
+
 }
 
 func TestRootAPIValidationErrors(t *testing.T) {

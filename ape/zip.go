@@ -48,7 +48,7 @@ func makeAlignExtra(base int64, nameLen int, align int64) []byte {
 // so its bytes occupy a single contiguous range directly streamable by the POSIX
 // APE bootstrapper, and its exact absolute file offset is recorded back into
 // prepared[i].fileOffset and manifest.
-func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUnixPayload, loaders []preparedLoader, manifest *Manifest, extra []Asset) error {
+func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUnixPayload, loaders []preparedLoader, manifest *Manifest, extra []Asset, stub *stubConfig) error {
 	est := 4096
 	for i := range loaders {
 		est += len(loaders[i].data) + zipPayloadAlign + 64
@@ -198,26 +198,41 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 	}
 
 	// Write optional extra assets (sorted for determinism).
-	if len(extra) > 0 {
-		sorted := append([]Asset(nil), extra...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
-		for _, asset := range sorted {
-			fh := &zip.FileHeader{
-				Name:     asset.Path,
-				Method:   zip.Deflate,
-				Modified: fixedTime,
-			}
-			fh.SetMode(0o644)
-			w, err := zw.CreateHeader(fh)
-			if err != nil {
-				_ = zw.Close()
-				return fmt.Errorf("create extra asset %q: %w", asset.Path, err)
-			}
-			if _, err := w.Write(asset.Data); err != nil {
-				_ = zw.Close()
-				return fmt.Errorf("write extra asset %q: %w", asset.Path, err)
-			}
+	sorted := append([]Asset(nil), extra...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	if stub.preserveAssets {
+		// The shell can append this independent archive to a native executable
+		// without bringing along the other targets and the APE manifest.
+		var archive bytes.Buffer
+		assets := zip.NewWriter(&archive)
+		if err := writeAssets(assets, sorted, fixedTime); err != nil {
+			return err
 		}
+		if err := assets.Close(); err != nil {
+			return err
+		}
+		if err := zw.Flush(); err != nil {
+			return err
+		}
+		const name = ".gape/assets.zip"
+		extra := makeAlignExtra(int64(buf.Len()), len(name), zipPayloadAlign)
+		stub.assetOffset = int64(buf.Len() + 30 + len(name) + len(extra))
+		stub.assetLength = int64(archive.Len())
+		w, err := zw.CreateRaw(&zip.FileHeader{
+			Name: name, Method: zip.Store, Extra: extra, CRC32: crc32.ChecksumIEEE(archive.Bytes()),
+			CompressedSize64: uint64(archive.Len()), UncompressedSize64: uint64(archive.Len()),
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := archive.WriteTo(w); err != nil {
+			return err
+		}
+	}
+
+	if err := writeAssets(zw, sorted, fixedTime); err != nil {
+		_ = zw.Close()
+		return err
 	}
 
 	// Write manifest JSON last so it contains all finalized offsets.
@@ -245,6 +260,21 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 
 	if err := zw.Close(); err != nil {
 		return fmt.Errorf("close zip archive: %w", err)
+	}
+	return nil
+}
+
+func writeAssets(zw *zip.Writer, assets []Asset, fixedTime time.Time) error {
+	for _, asset := range assets {
+		fh := &zip.FileHeader{Name: asset.Path, Method: zip.Deflate, Modified: fixedTime}
+		fh.SetMode(0o644)
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			return fmt.Errorf("create extra asset %q: %w", asset.Path, err)
+		}
+		if _, err := w.Write(asset.Data); err != nil {
+			return fmt.Errorf("write extra asset %q: %w", asset.Path, err)
+		}
 	}
 	return nil
 }

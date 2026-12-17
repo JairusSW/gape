@@ -42,9 +42,11 @@ type stubConfig struct {
 	enableBIOS     bool
 	biosCode       []byte
 	biosMessage    string
-	compression    Compression
 	controlFlags   bool
 	autoAssimilate bool
+	preserveAssets bool
+	assetOffset    int64
+	assetLength    int64
 	entries        []stubEntry
 }
 
@@ -244,6 +246,9 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// 2. Close heredoc + classic APE MZ stub terminator.
 	b.WriteString("\n" + cfg.heredocTag + "\n#'\"\n")
 
+	if cfg.autoAssimilate {
+		b.WriteString("#a:1\n")
+	}
 	// 3. Compact fixed-width #z: metadata table scanned in O(1) by native fast-loaders (ignored by /bin/sh).
 	// Format: #z:<2char> <off:8x><len:8x><raw:8x><comp:1d><doff:8x><dlen:8x><draw:8x><df:1d><hash16>
 	for _, e := range cfg.entries {
@@ -273,7 +278,11 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	if cfg.controlFlags {
 		b.WriteString("f=${GAPE_PASSTHROUGH:+x}${1:-}\n")
 	}
-	if cfg.compression != CompressionGzip {
+	allUseLoader := len(cfg.entries) != 0
+	for _, e := range cfg.entries {
+		allUseLoader = allUseLoader && e.hasLoader
+	}
+	if allUseLoader {
 		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
 		guard := ""
 		if cfg.autoAssimilate {
@@ -286,6 +295,26 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 	}
 
+	// Fast 4 KiB block-aligned slice reader _d <off> <len> -> stdout.
+	source := "$s"
+	if cfg.autoAssimilate {
+		source = "$S"
+	}
+	fmt.Fprintf(&b, "_d(){ q=$(($2/4096));r=$(($2%%4096));[ $q = 0 ]||dd if=\"%s\" bs=4096 skip=$(($1/4096)) count=$q||return;[ $r = 0 ]||dd if=\"%s\" bs=1 skip=$(($1+q*4096)) count=$r;} 2>/dev/null\n", source, source)
+	if cfg.autoAssimilate {
+		// A private hard link pins the source inode while another launch may replace
+		// the public path. Only create it for invocations that will assimilate.
+		b.WriteString("S=$s;k=$s.gape-src.$$;_u(){ rm -f \"$k\";}\n")
+		condition := ""
+		if cfg.controlFlags {
+			condition = "[ \"x$f\" = x--assimilate ]"
+		}
+		if condition != "" {
+			condition += "||"
+		}
+		condition += "{ [ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ];}"
+		fmt.Fprintf(&b, "%s&&ln -L \"$s\" \"$k\" 2>/dev/null&&{ S=$k;trap _u 0;[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
+	}
 	// 5. First-run / control-flag path: single `uname -sm` fork.
 	b.WriteString("um=$(uname -sm 2>/dev/null)\n")
 	if cfg.controlFlags {
@@ -381,15 +410,13 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	b.WriteString("esac\n")
 	b.WriteString("[ \"$o$lo\" ]||{ echo \"$0: unsupported $um\">&2;exit 126;}\n")
 
-	// Fast 4 KiB block-aligned slice reader _d <off> <len> -> stdout.
-	b.WriteString("_d(){ q=$(($2/4096));r=$(($2%4096));[ $q != 0 ]&&dd if=\"$s\" bs=4096 skip=$(($1/4096)) count=$q;[ $r != 0 ]&&dd if=\"$s\" bs=1 skip=$(($1+q*4096)) count=$r;:;} 2>/dev/null\n")
 	if hasNonZstd {
 		b.WriteString("_x(){ if [ \"$cz\" = 1 ];then _d $o $l|gzip -dc;else _d $o $l;fi>\"$1\"&&chmod 755 \"$1\";}\n")
 	}
 
 	// Ensure writable cache dir lazily.
 	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
-	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-${UID:-$(id -u 2>/dev/null||echo 0)};_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
+	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-$(id -u 2>/dev/null||echo 0);_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
 	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
 
 	// Bootstrap the gzip-compressed shared native fast-loader once per host.
@@ -399,32 +426,46 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 
 	// Optional --assimilate and/or --auto-assimilate: replace self in-place with native executable.
 	if cfg.controlFlags || cfg.autoAssimilate {
-		b.WriteString("_a(){ a=\"$s.gape.$$\";")
+		b.WriteString("_a(){ a=$s.gape.$$;")
+		if cfg.autoAssimilate {
+			b.WriteString("[ \"$S\" != \"$s\" ]||return 1;")
+		}
 		if hasAnyLoader && hasNonZstd {
-			b.WriteString("if [ \"$cz\" = 2 ]&&[ -x \"$L\" ];then \"$L\" --gape-assimilate \"$s\" \"$a\";else _x \"$a\";fi")
+			fmt.Fprintf(&b, "case $cz in 2)\"$L\" --gape-assimilate \"%s\" \"$a\";;*)_x \"$a\";;esac", source)
 		} else if hasAnyLoader {
-			b.WriteString("\"$L\" --gape-assimilate \"$s\" \"$a\"")
+			fmt.Fprintf(&b, "\"$L\" --gape-assimilate \"%s\" \"$a\"", source)
 		} else {
 			b.WriteString("_x \"$a\"")
+		}
+		if cfg.preserveAssets {
+			off, err := formatFixedDecimalW(cfg.assetOffset, decimalFieldWidth)
+			if err != nil {
+				return nil, err
+			}
+			size, err := formatFixedDecimalW(cfg.assetLength, decimalFieldWidth)
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(&b, "&&_d %s %s>>\"$a\"", off, size)
 		}
 		b.WriteString("&&mv -f \"$a\" \"$s\"&&return;rm -f \"$a\";return 1;}\n")
 		if cfg.controlFlags {
 			b.WriteString("[ \"x$f\" = x--assimilate ]&&{ _a&&exit||exit 1;}\n")
 		}
 		if cfg.autoAssimilate {
-			b.WriteString("[ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ]&&{ _a 2>/dev/null||[ \"$(_d 0 2)\" != MZ ];}&&exec \"$s\" \"$@\"\n")
+			b.WriteString("[ \"$S\" = \"$s\" ]||{ _a 2>/dev/null&&{ _u;exec \"$s\" \"$@\";};_u;S=$s;}\n")
 		}
 	}
 
 	if hasAnyLoader {
-		b.WriteString("[ -x \"$L\" ]&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
+		b.WriteString("[ \"$lo\" ]&&[ -x \"$L\" ]&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
 	}
 
 	// Pure POSIX shell fallback (only emitted when non-Zstd targets exist).
 	if hasNonZstd {
-		b.WriteString("_r(){ [ -x \"$1\" ]||{ p=$1.$$;_x \"$p\"&&mv -f \"$p\" \"$1\"||{ rm -f \"$p\";exit 126;};};}\n")
-		b.WriteString("[ \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ]&&{ _r \"$c/$h\";exec -a \"$0\" \"$c/$h\" \"$@\";}\n")
-		b.WriteString("b=${0##*/};case $b in ''|.|..)b=bin;;esac;d=$c/$h;mkdir -p \"$d\" 2>/dev/null;t=$d/$b;_r \"$t\";exec \"$t\" \"$@\"\n")
+		b.WriteString("t=$c/p-$h/${s##*/};[ -x \"$t\" ]||{ mkdir -p \"${t%/*}\"&&_x \"$t.$$\"&&mv -f \"$t.$$\" \"$t\"||{ rm -f \"$t.$$\";exit 126;};}\n")
+		b.WriteString("export GAPE_SOURCE=\"$s\" GAPE_PAYLOAD=\"$t\"\n")
+		b.WriteString("[ \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ]&&exec -a \"$0\" \"$t\" \"$@\";exec \"$t\" \"$@\"\n")
 	}
 	b.WriteString("exit 127\n")
 

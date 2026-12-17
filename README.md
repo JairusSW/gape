@@ -140,7 +140,7 @@ Every `gape` binary (`gape-ape-v1`) is a quad-polyglot modeled on [Cosmopolitan 
 
 1. **Native Windows PE32+ (`0x00`..`peSize`)** — Valid `MZ` DOS header (`MZqHpF='`) with relocated `PE\0\0` headers. Windows launches it natively via the kernel PE loader with **0.00 ms** overhead, and its immutable raw sections double as the zero-cost Zstd dictionary for all other `amd64` OSes.
 2. **Optional 16-bit x86 BIOS MBR (`0x00`..`0x1FF`, `0x55AA`)** — Enabled with `--bios` or `--os ...,bios`.
-3. **In-memory native loaders (`macOS`, `Linux`, `FreeBSD`)** — Bootstrapped once per host into `~/.cache/gape/.gape-ldr-1` (`20–27 KiB` gzipped for Linux/FreeBSD, `62 KiB` universal macOS) with zero-fork dispatch:
+3. **In-memory native loaders (`macOS`, `Linux`, `FreeBSD`)** — Bootstrapped once per host into `~/.cache/gape/.gape-ldr-3` (`20–27 KiB` gzipped for Linux/FreeBSD, `62 KiB` universal macOS) with zero-fork dispatch:
    - **macOS (`arm64` & `amd64`)**: In-memory Mach-O loader (`MAP_ANONYMOUS`, `LC_DYLD_INFO_ONLY` & `LC_DYLD_CHAINED_FIXUPS`, TinyGo `__thread_vars` TLV, W^X `mprotect`, `sys_icache_invalidate`) — zero payload disk writes and zero per-binary AMFI scans.
    - **Linux & FreeBSD (`amd64` & `arm64`)**: Zero-libc static ELF64 loader linked at `0x70000000` with zero-copy `mmap` (`--compress none`), in-memory Zstd+delta (`--compress zstd`), in-place `auxv` patching, `memfd_create`/`execveat` fallback for PIE/dynamic ELFs, and Linux `binfmt_misc` support.
    - **OpenBSD / NetBSD / `riscv64` / `386`**: Portable 4 KiB-aligned POSIX `dd | gzip -dc` fallback.
@@ -180,10 +180,11 @@ Default `gape build` includes `windows/amd64`, `darwin/{amd64,arm64}`, and `linu
 
 ### Runtime flags & environment variables
 
-- `./app.com --assimilate` — Atomically replaces `app.com` in-place with the host platform's native executable (ELF / Mach-O).
+- `./app.com --assimilate` — Atomically replaces `app.com` in-place with the host platform's native executable (ELF / Mach-O), retaining bundled assets.
 - `gape build --auto-assimilate` (or `gape pack --auto-assimilate`) — Automatically assimilates the binary in-place on its first writable Unix run for 0ms native startup thereafter; set `GAPE_NO_ASSIMILATE=1` to opt out at runtime.
 - `./app.com --gape-info` — Prints format version, host OS/Arch, and embedded targets.
 - `GAPE_PASSTHROUGH=1` (or build with `--no-control-flags`) — Forwards every argument verbatim without intercepting control flags.
+- `--no-loader` — Runs a native executable from the Unix cache. Use this mode for applications that restart themselves through the path returned by `os.Executable()`.
 - `GAPE_CACHE_DIR` — Overrides the Unix loader/cache directory (defaults to `$XDG_CACHE_HOME/gape` or `$HOME/.cache/gape`).
 
 ## Packages
