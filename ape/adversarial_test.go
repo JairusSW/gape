@@ -194,7 +194,11 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 	}
 
 	// 2. 16-way concurrent --auto-assimilate race test!
-	racePath := filepath.Join(dir, "race-auto.com")
+	raceDir := filepath.Join(dir, "race")
+	if err := os.MkdirAll(raceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	racePath := filepath.Join(raceDir, "race-auto.com")
 	if _, err := PackToFile(racePath, []Payload{{OS: runtime.GOOS, Arch: runtime.GOARCH, Data: hostBytes}}, Options{AutoAssimilate: true}); err != nil {
 		t.Fatalf("PackToFile race-auto: %v", err)
 	}
@@ -208,19 +212,40 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			cmd := exec.Command("/bin/sh", "-c", `"$1" "$2"`, "_", racePath, fmt.Sprintf("w%d", id))
-			cmd.Env = raceEnv
-			out, err := cmd.CombinedOutput()
-			want := fmt.Sprintf("ARGS:w%d", id)
-			if err != nil || strings.TrimSpace(string(out)) != want {
-				errCh <- fmt.Errorf("worker %d: err=%v out=%q want=%q", id, err, out, want)
+			arg := fmt.Sprintf("w%d", id)
+			want := "ARGS:" + arg
+			var out []byte
+			var err error
+			for attempt := 0; attempt < 2; attempt++ {
+				cmd := exec.Command("/bin/sh", "-c", `"$1" "$2"`, "_", racePath, arg)
+				cmd.Env = raceEnv
+				out, err = cmd.CombinedOutput()
+				if err == nil && strings.TrimSpace(string(out)) == want {
+					return
+				}
+				// Outer /bin/sh can hit an inherent ENOEXEC->open TOCTOU ("cannot execute binary file")
+				// if another worker atomically replaces racePath between execve and script open.
+				if attempt == 0 && strings.Contains(string(out), "cannot execute binary file") {
+					continue
+				}
+				break
 			}
+			errCh <- fmt.Errorf("worker %d: err=%v out=%q want=%q", id, err, out, want)
 		}(i)
 	}
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+	// Verify racePath is assimilated to the exact native binary with zero leftover temp files.
+	after, err := os.ReadFile(racePath)
+	if err != nil || !bytes.Equal(after, hostBytes) {
+		t.Fatalf("post-race binary mismatch: err=%v len=%d want=%d", err, len(after), len(hostBytes))
+	}
+	entries, err := os.ReadDir(raceDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "race-auto.com" {
+		t.Fatalf("unexpected leftover files in raceDir: %v, %v", entries, err)
 	}
 }
 
