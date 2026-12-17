@@ -85,9 +85,32 @@ func OpenPath(path string) (*FS, error) {
 	return &FS{rc: rc}, nil
 }
 
+// Compile-time checks that *FS implements standard io/fs extension interfaces.
+var (
+	_ fs.FS         = (*FS)(nil)
+	_ fs.ReadFileFS = (*FS)(nil)
+	_ fs.ReadDirFS  = (*FS)(nil)
+	_ fs.StatFS     = (*FS)(nil)
+)
+
 // Open implements fs.FS.
 func (z *FS) Open(name string) (fs.File, error) {
 	return z.rc.Open(name)
+}
+
+// ReadFile implements fs.ReadFileFS, reading the named file from the PKZIP archive.
+func (z *FS) ReadFile(name string) ([]byte, error) {
+	return fs.ReadFile(z.rc, name)
+}
+
+// ReadDir implements fs.ReadDirFS, listing entries in the named directory.
+func (z *FS) ReadDir(name string) ([]fs.DirEntry, error) {
+	return fs.ReadDir(z.rc, name)
+}
+
+// Stat implements fs.StatFS, returning FileInfo for the named file or directory.
+func (z *FS) Stat(name string) (fs.FileInfo, error) {
+	return fs.Stat(z.rc, name)
 }
 
 // Close releases the underlying file handle.

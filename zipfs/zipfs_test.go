@@ -41,4 +41,19 @@ func TestOpenPathReadsEmbeddedAssets(t *testing.T) {
 	if string(got) != "hello from /zip" {
 		t.Fatalf("got %q, want %q", got, "hello from /zip")
 	}
+
+	gotDirect, err := zfs.ReadFile("data/greeting.txt")
+	if err != nil || string(gotDirect) != "hello from /zip" {
+		t.Fatalf("zfs.ReadFile = %q, %v", gotDirect, err)
+	}
+
+	info, err := zfs.Stat("data/greeting.txt")
+	if err != nil || info.Size() != int64(len("hello from /zip")) {
+		t.Fatalf("zfs.Stat = %v, %v", info, err)
+	}
+
+	entries, err := zfs.ReadDir("data")
+	if err != nil || len(entries) != 1 || entries[0].Name() != "greeting.txt" {
+		t.Fatalf("zfs.ReadDir(data) = %v, %v", entries, err)
+	}
 }
