@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 package ape
 
@@ -36,12 +36,12 @@ type stubEntry struct {
 }
 
 type stubConfig struct {
-	heredocTag   string
-	hasWindowsPE bool
-	windowsArch  string
-	enableBIOS   bool
-	biosCode     []byte
-	biosMessage  string
+	heredocTag     string
+	hasWindowsPE   bool
+	windowsArch    string
+	enableBIOS     bool
+	biosCode       []byte
+	biosMessage    string
 	compression    Compression
 	controlFlags   bool
 	autoAssimilate bool

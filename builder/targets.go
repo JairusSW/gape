@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 // Package builder compiles Go and TinyGo packages for multiple OS/Arch targets
 // in parallel and packs them into a single Actually Portable Executable (APE).

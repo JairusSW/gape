@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 // Package ape packs multi-platform native executables into a single
 // Actually Portable Executable (APE) polyglot file.
@@ -154,16 +154,16 @@ type ManifestEntry struct {
 
 // Manifest is stored in .gape/manifest.json inside every gape APE executable.
 type Manifest struct {
-	Format       string            `json:"format"`
-	HasWindowsPE bool              `json:"has_windows_pe"`
-	HasBIOS      bool              `json:"has_bios,omitempty"`
-	PEOffset     uint32            `json:"pe_offset,omitempty"`
-	PESize       int64             `json:"pe_size,omitempty"`
+	Format         string            `json:"format"`
+	HasWindowsPE   bool              `json:"has_windows_pe"`
+	HasBIOS        bool              `json:"has_bios,omitempty"`
+	PEOffset       uint32            `json:"pe_offset,omitempty"`
+	PESize         int64             `json:"pe_size,omitempty"`
 	Compression    Compression       `json:"compression"`
 	ControlFlags   bool              `json:"control_flags"`
 	AutoAssimilate bool              `json:"auto_assimilate,omitempty"`
 	Entries        []ManifestEntry   `json:"entries"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
 }
 
 const (
@@ -185,7 +185,7 @@ type preparedUnixPayload struct {
 	loaderZipPath    string
 	loaderOffset     int64
 	loaderSize       int64
-	dictBaseIdx      int   // dictBaseNone, dictBaseWindowsPE, or index in prepared
+	dictBaseIdx      int // dictBaseNone, dictBaseWindowsPE, or index in prepared
 	dictOffset       int64
 	dictSize         int64
 	dictRawSize      int64
@@ -341,12 +341,12 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 
 	// Pass 1: render stub with placeholder offsets to lock down exact byte length.
 	stubSpec := stubConfig{
-		heredocTag:   "gape_" + nonce,
-		hasWindowsPE: winPayload != nil,
-		windowsArch:  winArch,
-		enableBIOS:   enableBIOS,
-		biosCode:     biosCode,
-		biosMessage:  opts.BIOSMessage,
+		heredocTag:     "gape_" + nonce,
+		hasWindowsPE:   winPayload != nil,
+		windowsArch:    winArch,
+		enableBIOS:     enableBIOS,
+		biosCode:       biosCode,
+		biosMessage:    opts.BIOSMessage,
 		compression:    comp,
 		controlFlags:   controlFlags,
 		autoAssimilate: opts.AutoAssimilate,
@@ -382,11 +382,11 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 
 	// Stage 3: build manifest & PKZIP overlay starting at len(prefix).
 	manifest := &Manifest{
-		Format:       FormatVersion,
-		HasWindowsPE: winPayload != nil,
-		HasBIOS:      enableBIOS,
-		PEOffset:     peOffset,
-		PESize:       peSize,
+		Format:         FormatVersion,
+		HasWindowsPE:   winPayload != nil,
+		HasBIOS:        enableBIOS,
+		PEOffset:       peOffset,
+		PESize:         peSize,
 		Compression:    comp,
 		ControlFlags:   controlFlags,
 		AutoAssimilate: opts.AutoAssimilate,

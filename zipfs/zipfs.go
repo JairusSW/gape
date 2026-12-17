@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 // Package zipfs exposes the PKZIP overlay embedded inside a running gape APE
 // executable as a standard io/fs.FS (matching Cosmopolitan's /zip virtual
