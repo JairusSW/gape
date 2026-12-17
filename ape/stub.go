@@ -122,54 +122,54 @@ func unamePattern(osName, arch string, darwinRosettaFallback bool) string {
 	case "darwin":
 		switch arch {
 		case "arm64":
-			return `"Darwin arm64"|"Darwin arm64e"`
+			return `Darwin?arm64*`
 		case "amd64":
 			if darwinRosettaFallback {
-				return `"Darwin x86_64"|"Darwin arm64"|"Darwin arm64e"`
+				return `Darwin?x86_64|Darwin?arm64*`
 			}
-			return `"Darwin x86_64"`
+			return `Darwin?x86_64`
 		}
 	case "linux":
 		switch arch {
 		case "amd64":
-			return `"Linux x86_64"|"Linux amd64"`
+			return `Linux?x86_64|Linux?amd64`
 		case "arm64":
-			return `"Linux aarch64"|"Linux arm64"`
+			return `Linux?aarch64|Linux?arm64`
 		case "riscv64":
-			return `"Linux riscv64"`
+			return `Linux?riscv64`
 		case "386":
-			return `"Linux i686"|"Linux i386"`
+			return `Linux?i686|Linux?i386`
 		}
 	case "freebsd":
 		switch arch {
 		case "amd64":
-			return `"FreeBSD amd64"|"FreeBSD x86_64"`
+			return `FreeBSD?amd64|FreeBSD?x86_64`
 		case "arm64":
-			return `"FreeBSD arm64"|"FreeBSD aarch64"`
+			return `FreeBSD?arm64|FreeBSD?aarch64`
 		case "riscv64":
-			return `"FreeBSD riscv64"`
+			return `FreeBSD?riscv64`
 		case "386":
-			return `"FreeBSD i386"`
+			return `FreeBSD?i386`
 		}
 	case "openbsd":
 		switch arch {
 		case "amd64":
-			return `"OpenBSD amd64"`
+			return `OpenBSD?amd64`
 		case "arm64":
-			return `"OpenBSD arm64"`
+			return `OpenBSD?arm64`
 		case "riscv64":
-			return `"OpenBSD riscv64"`
+			return `OpenBSD?riscv64`
 		case "386":
-			return `"OpenBSD i386"`
+			return `OpenBSD?i386`
 		}
 	case "netbsd":
 		switch arch {
 		case "amd64":
-			return `"NetBSD amd64"`
+			return `NetBSD?amd64`
 		case "arm64":
-			return `"NetBSD evbarm"|"NetBSD arm64"`
+			return `NetBSD?evbarm|NetBSD?arm64`
 		case "386":
-			return `"NetBSD i386"`
+			return `NetBSD?i386`
 		}
 	}
 	return fmt.Sprintf("%q", osName+" "+arch)
@@ -252,25 +252,21 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// the shared native fast-loader ($L = $c/.gape-ldr-1) without even forking `uname`.
 	// Omitted for pure gzip builds so cold gzip binaries never hit exec-then-125 when a
 	// shared loader is already installed on the host.
-	b.WriteString("s=$0\ncase $s in */*);; *) s=$(command -v -- \"$s\" 2>/dev/null)||s=./$s;; esac\n")
-	b.WriteString("c=${GAPE_CACHE_DIR:-}\n")
-	b.WriteString("[ -n \"$c\" ]||{ [ -n \"${XDG_CACHE_HOME:-}\" ]&&c=$XDG_CACHE_HOME/gape||c=${HOME:+$HOME/.cache/gape};}\n")
+	b.WriteString("s=$0;case $s in */*);;*)s=$(command -v \"$s\" 2>/dev/null)||s=./$s;;esac\n")
+	b.WriteString("c=${GAPE_CACHE_DIR:-${XDG_CACHE_HOME:+$XDG_CACHE_HOME/gape}};c=${c:-${HOME:+$HOME/.cache/gape}}\n")
 	if cfg.controlFlags {
 		b.WriteString("f=${GAPE_PASSTHROUGH:+x}${1:-}\n")
 	}
 	if cfg.compression != CompressionGzip {
 		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
+		guard := ""
 		if cfg.autoAssimilate {
-			autoFast := `[ -z "${GAPE_NO_ASSIMILATE:-}" ]&&[ -w "$s" ]&&{ a="$s.gape.$$";"$L" --gape-assimilate "$s" "$a" 2>/dev/null&&mv -f "$a" "$s" 2>/dev/null&&exec "$s" "$@";rm -f "$a" 2>/dev/null;};`
-			if cfg.controlFlags {
-				fmt.Fprintf(&b, "if [ -n \"$c\" ]&&[ -x \"$L\" ];then case $f in --assimilate|--gape-info);; *) %sexec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";; esac;fi\n", autoFast)
-			} else {
-				fmt.Fprintf(&b, "if [ -n \"$c\" ]&&[ -x \"$L\" ];then %sexec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";fi\n", autoFast)
-			}
-		} else if cfg.controlFlags {
-			b.WriteString("if [ -n \"$c\" ]&&[ -x \"$L\" ];then case $f in --assimilate|--gape-info);; *) exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";; esac;fi\n")
+			guard = `&&{ [ "${GAPE_NO_ASSIMILATE:-}" ]||[ ! -w "$s" ];}`
+		}
+		if cfg.controlFlags {
+			fmt.Fprintf(&b, "if [ \"$c\" ]&&[ -x \"$L\" ]%s;then case $f in --assimilate|--gape-info);;*)exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";;esac;fi\n", guard)
 		} else {
-			b.WriteString("[ -n \"$c\" ]&&[ -x \"$L\" ]&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
+			fmt.Fprintf(&b, "[ \"$c\" ]&&[ -x \"$L\" ]%s&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n", guard)
 		}
 	}
 
@@ -278,7 +274,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	b.WriteString("um=$(uname -sm 2>/dev/null)\n")
 	if cfg.controlFlags {
 		list := stubTargetList(cfg)
-		fmt.Fprintf(&b, "[ \"$f\" = --gape-info ]&&{ printf 'format=%s host=%%s targets=%s\\n' \"$um\";exit 0;}\n", FormatVersion, strings.Join(list, ","))
+		fmt.Fprintf(&b, "[ \"$f\" = --gape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))
 	}
 
 	hasDarwinAMD64 := false
@@ -321,7 +317,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			fmt.Fprintf(&b, "\"Darwin arm64\"|\"Darwin arm64e\"|\"Darwin x86_64\")lo=%s;ll=%s;cz=2;;\n", lOffStr, lLenStr)
+			fmt.Fprintf(&b, "Darwin?arm64*|Darwin?x86_64)lo=%s;ll=%s;cz=2;;\n", lOffStr, lLenStr)
 			continue
 		}
 
@@ -367,22 +363,22 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 	}
 	b.WriteString("esac\n")
-	b.WriteString("[ -n \"$o$lo\" ]||{ echo \"$0: unsupported $um\" >&2;exit 126;}\n")
+	b.WriteString("[ \"$o$lo\" ]||{ echo \"$0: unsupported $um\">&2;exit 126;}\n")
 
 	// Fast 4 KiB block-aligned slice reader _d <off> <len> -> stdout.
-	b.WriteString("_d(){ q=$(($2/4096));r=$(($2%4096));[ $q -gt 0 ]&&dd if=\"$s\" bs=4096 skip=$(($1/4096)) count=$q;[ $r -gt 0 ]&&dd if=\"$s\" bs=1 skip=$(($1+q*4096)) count=$r;:;}\n")
+	b.WriteString("_d(){ q=$(($2/4096));r=$(($2%4096));[ $q != 0 ]&&dd if=\"$s\" bs=4096 skip=$(($1/4096)) count=$q;[ $r != 0 ]&&dd if=\"$s\" bs=1 skip=$(($1+q*4096)) count=$r;:;} 2>/dev/null\n")
 	if hasNonZstd {
-		b.WriteString("_x(){ if [ \"$cz\" = 1 ];then _d \"$o\" \"$l\" 2>/dev/null|gzip -dc>\"$1\";else _d \"$o\" \"$l\" 2>/dev/null>\"$1\";fi&&chmod 755 \"$1\";}\n")
+		b.WriteString("_x(){ if [ \"$cz\" = 1 ];then _d $o $l|gzip -dc;else _d $o $l;fi>\"$1\"&&chmod 755 \"$1\";}\n")
 	}
 
 	// Ensure writable cache dir lazily.
-	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p \"$1\" 2>/dev/null);[ -w \"$1\" ];}\n")
-	b.WriteString("[ -n \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-${UID:-$(id -u 2>/dev/null||echo 0)};_m \"$c\";}||{ echo \"$0: no cache\" >&2;exit 126;}\n")
+	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
+	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-${UID:-$(id -u 2>/dev/null||echo 0)};_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
 	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
 
 	// Bootstrap the gzip-compressed shared native fast-loader once per host.
 	if hasAnyLoader {
-		b.WriteString("if [ -n \"$lo\" ]&&[ ! -x \"$L\" ];then lp=$c/.l.$$;_d \"$lo\" \"$ll\" 2>/dev/null|gzip -dc>\"$lp\"&&chmod 755 \"$lp\"&&mv -f \"$lp\" \"$L\"||rm -f \"$lp\";fi\n")
+		b.WriteString("[ \"$lo\" ]&&[ ! -x \"$L\" ]&&{ lp=$c/.l.$$;_d $lo $ll|gzip -dc>\"$lp\"&&chmod 755 \"$lp\"&&mv -f \"$lp\" \"$L\"||rm -f \"$lp\";}\n")
 	}
 
 	// Optional --assimilate and/or --auto-assimilate: replace self in-place with native executable.
@@ -395,9 +391,9 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		} else {
 			b.WriteString("_x \"$a\"")
 		}
-		b.WriteString("&&mv -f \"$a\" \"$s\"&&return 0;rm -f \"$a\";return 1;}\n")
+		b.WriteString("&&mv -f \"$a\" \"$s\"&&return;rm -f \"$a\";return 1;}\n")
 		if cfg.controlFlags {
-			b.WriteString("[ \"$f\" = --assimilate ]&&{ _a&&exit 0||exit 1;}\n")
+			b.WriteString("[ \"$f\" = --assimilate ]&&{ _a&&exit||exit 1;}\n")
 		}
 		if cfg.autoAssimilate {
 			b.WriteString("[ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ]&&_a 2>/dev/null&&exec \"$s\" \"$@\"\n")
@@ -411,8 +407,8 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// Pure POSIX shell fallback (only emitted when non-Zstd targets exist).
 	if hasNonZstd {
 		b.WriteString("_r(){ [ -x \"$1\" ]||{ p=$1.$$;_x \"$p\"&&mv -f \"$p\" \"$1\"||{ rm -f \"$p\";exit 126;};};}\n")
-		b.WriteString("if [ -n \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ];then _r \"$c/$h\";exec -a \"$0\" \"$c/$h\" \"$@\";fi\n")
-		b.WriteString("b=${0##*/};case $b in ''|.|..)b=bin;;esac;d=$c/$h;[ -d \"$d\" ]||mkdir -p \"$d\" 2>/dev/null;t=$d/$b;_r \"$t\";exec \"$t\" \"$@\"\n")
+		b.WriteString("[ \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ]&&{ _r \"$c/$h\";exec -a \"$0\" \"$c/$h\" \"$@\";}\n")
+		b.WriteString("b=${0##*/};case $b in ''|.|..)b=bin;;esac;d=$c/$h;mkdir -p \"$d\" 2>/dev/null;t=$d/$b;_r \"$t\";exec \"$t\" \"$@\"\n")
 	}
 	b.WriteString("exit 127\n")
 

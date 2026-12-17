@@ -98,7 +98,7 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 			t.Fatalf("gape build --auto-assimilate: %v", err)
 		}
 		autoCache := filepath.Join(t.TempDir(), "autocache")
-		autoCmd1 := exec.Command(autoPath, "first")
+		autoCmd1 := exec.Command("/bin/sh", autoPath, "first")
 		autoCmd1.Env = append(os.Environ(), "GAPE_CACHE_DIR="+autoCache)
 		if out, err := autoCmd1.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "cli-ok:[first]" {
 			t.Fatalf("first auto-assimilate run: %v, out=%q", err, out)

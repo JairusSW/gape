@@ -462,7 +462,7 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 			env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
 
 			// 1. --gape-info must NOT assimilate.
-			infoCmd := exec.Command(appPath, "--gape-info")
+			infoCmd := exec.Command("/bin/sh", appPath, "--gape-info")
 			infoCmd.Env = env
 			if out, err := infoCmd.CombinedOutput(); err != nil {
 				t.Fatalf("--gape-info: %v\n%s", err, out)
@@ -473,7 +473,7 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 			}
 
 			// 2. GAPE_NO_ASSIMILATE=1 must run normally without assimilating.
-			noAssimCmd := exec.Command(appPath, "opt-out")
+			noAssimCmd := exec.Command("/bin/sh", appPath, "opt-out")
 			noAssimCmd.Env = append(env, "GAPE_NO_ASSIMILATE=1")
 			out, err := noAssimCmd.CombinedOutput()
 			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:opt-out" {
@@ -488,7 +488,7 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 			if err := os.Chmod(appPath, 0o555); err != nil {
 				t.Fatal(err)
 			}
-			roCmd := exec.Command(appPath, "readonly")
+			roCmd := exec.Command("/bin/sh", appPath, "readonly")
 			roCmd.Env = env
 			out, err = roCmd.CombinedOutput()
 			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:readonly" {
@@ -503,7 +503,7 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 			if err := os.Chmod(appPath, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			run1 := exec.Command(appPath, "first", "run")
+			run1 := exec.Command("/bin/sh", appPath, "first", "run")
 			run1.Env = env
 			out, err = run1.CombinedOutput()
 			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:first,run" {
