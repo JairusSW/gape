@@ -1,10 +1,6 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/readme-banner/banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset=".github/readme-banner/banner-light.svg">
-    <img src=".github/readme-banner/banner-light.svg" alt="gape" width="100%">
-  </picture>
-</h1>
+<h1 align="center"><pre>╔═╗╔═╗╔═╗╔═╗
+║ ╦╠═╣╠═╝║╣ 
+╚═╝╩ ╩╩  ╚═╝</pre></h1>
 
 <p align="center">
   build-once, run-anywhere actually portable executables for go
