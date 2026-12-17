@@ -233,6 +233,28 @@ func TestPackWithBIOSMBRAndAllSevenOSes(t *testing.T) {
 		t.Fatalf("debug/pe.Open with BIOS MBR: %v", err)
 	}
 	defer pf.Close()
+
+	// Verify detects tampered BIOS MBR bytes.
+	tamperedMBR := append([]byte(nil), raw...)
+	tamperedMBR[0x50] ^= 0xFF
+	tamperedMBRPath := filepath.Join(dir, "tampered-mbr.com")
+	if err := os.WriteFile(tamperedMBRPath, tamperedMBR, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(tamperedMBRPath); err == nil {
+		t.Fatal("expected Verify to reject tampered BIOS MBR")
+	}
+
+	// Verify detects tampered Windows PE body bytes via PE checksum.
+	tamperedPE := append([]byte(nil), raw...)
+	tamperedPE[manifest.PESize-16] ^= 0xFF
+	tamperedPEPath := filepath.Join(dir, "tampered-pe.com")
+	if err := os.WriteFile(tamperedPEPath, tamperedPE, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(tamperedPEPath); err == nil {
+		t.Fatal("expected Verify to reject tampered Windows PE")
+	}
 	if runtime.GOOS != "windows" {
 		infoCmd := exec.Command("/bin/sh", outPath, "--gape-info")
 		var stdout, stderr bytes.Buffer

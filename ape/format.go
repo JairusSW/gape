@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -420,8 +421,9 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		})
 	}
 
-	zipBytes, err := buildZipOverlay(int64(len(prefix)), prepared, loaders, manifest, opts.ExtraAssets)
-	if err != nil {
+	var outBuf bytes.Buffer
+	outBuf.Write(prefix)
+	if err := appendZipOverlay(&outBuf, int64(len(prefix)), prepared, loaders, manifest, opts.ExtraAssets); err != nil {
 		return nil, nil, fmt.Errorf("ape: build zip overlay: %w", err)
 	}
 
@@ -435,25 +437,19 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		return nil, nil, fmt.Errorf("ape: internal error: stub length changed between passes (%d -> %d)", len(stubPass1), len(stubPass2))
 	}
 
-	// Patch finalized stub into prefix (preserving e_lfanew at 0x3C..0x3F if PE).
-	// Note: prefix[peRawBase:peSize] is untouched, preserving bit-for-bit equality with the Zstd raw PE dictionary.
+	// Patch finalized stub into out (preserving e_lfanew at 0x3C..0x3F if PE).
+	// Note: out[peRawBase:peSize] is untouched, preserving bit-for-bit equality with the Zstd raw PE dictionary.
+	out := outBuf.Bytes()
 	if winPayload != nil {
-		savedLfanew := [4]byte{prefix[0x3C], prefix[0x3D], prefix[0x3E], prefix[0x3F]}
-		copy(prefix[:len(stubPass2)], stubPass2)
-		copy(prefix[0x3C:0x40], savedLfanew[:])
-		updatePEChecksum(prefix, peOffset)
-	} else {
-		copy(prefix[:len(stubPass2)], stubPass2)
-	}
-
-	out := make([]byte, len(prefix)+len(zipBytes))
-	copy(out, prefix)
-	copy(out[len(prefix):], zipBytes)
-
-	if winPayload != nil {
+		savedLfanew := [4]byte{out[0x3C], out[0x3D], out[0x3E], out[0x3F]}
+		copy(out[:len(stubPass2)], stubPass2)
+		copy(out[0x3C:0x40], savedLfanew[:])
+		updatePEChecksum(out[:peSize], peOffset)
 		if err := validatePE(out[:peSize]); err != nil {
 			return nil, nil, fmt.Errorf("ape: relocated PE validation failed: %w", err)
 		}
+	} else {
+		copy(out[:len(stubPass2)], stubPass2)
 	}
 	return out, manifest, nil
 }
@@ -654,6 +650,10 @@ func decompressZstd(src []byte, rawDict []byte) ([]byte, error) {
 }
 
 func decompressEntry(apeData []byte, entry ManifestEntry) ([]byte, error) {
+	return decompressEntryWithCache(apeData, entry, nil)
+}
+
+func decompressEntryWithCache(apeData []byte, entry ManifestEntry, dictCache map[int64][]byte) ([]byte, error) {
 	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(apeData)) {
 		return nil, fmt.Errorf("entry %s/%s out of bounds", entry.OS, entry.Arch)
 	}
@@ -678,10 +678,17 @@ func decompressEntry(apeData []byte, entry ManifestEntry) ([]byte, error) {
 			}
 			dslice := apeData[entry.DictOffset : entry.DictOffset+entry.DictSize]
 			if entry.DictCompressed {
-				var err error
-				dict, err = decompressZstd(dslice, nil)
-				if err != nil {
-					return nil, fmt.Errorf("decompress base dictionary for %s/%s: %w", entry.OS, entry.Arch, err)
+				if cached, ok := dictCache[entry.DictOffset]; ok {
+					dict = cached
+				} else {
+					var err error
+					dict, err = decompressZstd(dslice, nil)
+					if err != nil {
+						return nil, fmt.Errorf("decompress base dictionary for %s/%s: %w", entry.OS, entry.Arch, err)
+					}
+					if dictCache != nil {
+						dictCache[entry.DictOffset] = dict
+					}
 				}
 			} else {
 				dict = dslice
@@ -752,6 +759,10 @@ func InspectReader(r io.ReaderAt, size int64) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ape: open zip directory: %w", err)
 	}
+	return inspectZipReader(zr)
+}
+
+func inspectZipReader(zr *zip.Reader) (*Manifest, error) {
 	for _, f := range zr.File {
 		if f.Name == ManifestZipPath {
 			rc, err := f.Open()
@@ -769,13 +780,17 @@ func InspectReader(r io.ReaderAt, size int64) (*Manifest, error) {
 	return nil, errors.New("ape: manifest not found in zip archive")
 }
 
-// Verify checks the PE headers (if present), PKZIP integrity, byte offsets, and SHA-256 digests of every payload.
+// Verify checks the PE headers (if present), BIOS MBR (if present), PKZIP integrity, byte offsets, and SHA-256 digests of every payload.
 func Verify(path string) (*Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	m, err := InspectReader(bytes.NewReader(data), int64(len(data)))
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("ape: invalid zip archive: %w", err)
+	}
+	m, err := inspectZipReader(zr)
 	if err != nil {
 		return nil, err
 	}
@@ -800,17 +815,29 @@ func Verify(path string) (*Manifest, error) {
 		if err := validatePE(data[:m.PESize]); err != nil {
 			return nil, fmt.Errorf("ape: invalid PE image: %w", err)
 		}
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, fmt.Errorf("ape: invalid zip archive: %w", err)
+		if err := verifyPEChecksum(data[:m.PESize], m.PEOffset); err != nil {
+			return nil, fmt.Errorf("ape: invalid PE image: %w", err)
+		}
 	}
 	zipEntries := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
 		zipEntries[f.Name] = f
 	}
+	dictCache := make(map[int64][]byte)
 	for _, entry := range m.Entries {
-		if entry.Role == "pe" || entry.Role == "bios" {
+		if entry.Role == "pe" {
+			continue
+		}
+		if entry.Role == "bios" {
+			if len(data) < biosSectorSize {
+				return nil, fmt.Errorf("ape: file too small for BIOS MBR (%d < %d)", len(data), biosSectorSize)
+			}
+			if entry.SHA256 != "" {
+				sum := sha256.Sum256(data[:biosSectorSize])
+				if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
+					return nil, fmt.Errorf("ape: BIOS MBR sha256 mismatch (%s != %s)", got, entry.SHA256)
+				}
+			}
 			continue
 		}
 		if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset+entry.CompressedSize > int64(len(data)) {
@@ -821,19 +848,21 @@ func Verify(path string) (*Manifest, error) {
 		if !ok {
 			return nil, fmt.Errorf("ape: entry %s/%s missing zip entry %q", entry.OS, entry.Arch, entry.ZipPath)
 		}
-		rc, err := zf.Open()
+		if zf.Method != zip.Store {
+			return nil, fmt.Errorf("ape: entry %s/%s zip entry %q uses method %d, want Store", entry.OS, entry.Arch, entry.ZipPath, zf.Method)
+		}
+		dataOff, err := zf.DataOffset()
 		if err != nil {
-			return nil, fmt.Errorf("ape: open zip entry %q: %w", entry.ZipPath, err)
+			return nil, fmt.Errorf("ape: zip data offset for %q: %w", entry.ZipPath, err)
 		}
-		zdata, err := io.ReadAll(rc)
-		_ = rc.Close()
-		if err != nil {
-			return nil, fmt.Errorf("ape: read zip entry %q: %w", entry.ZipPath, err)
+		if dataOff != entry.Offset || zf.UncompressedSize64 != uint64(entry.CompressedSize) {
+			return nil, fmt.Errorf("ape: entry %s/%s raw offset/size does not match zip entry (%d+%d != %d+%d)",
+				entry.OS, entry.Arch, entry.Offset, entry.CompressedSize, dataOff, zf.UncompressedSize64)
 		}
-		if !bytes.Equal(slice, zdata) {
-			return nil, fmt.Errorf("ape: entry %s/%s raw offset slice does not match zip entry bytes", entry.OS, entry.Arch)
+		if crc := crc32.ChecksumIEEE(slice); crc != zf.CRC32 {
+			return nil, fmt.Errorf("ape: entry %s/%s zip crc32 mismatch (%#08x != %#08x)", entry.OS, entry.Arch, crc, zf.CRC32)
 		}
-		raw, err := decompressEntry(data, entry)
+		raw, err := decompressEntryWithCache(data, entry, dictCache)
 		if err != nil {
 			return nil, fmt.Errorf("ape: decompress %s/%s: %w", entry.OS, entry.Arch, err)
 		}

@@ -226,30 +226,50 @@ func rvaToFileOffset(img []byte, secTableOff uint32, numSections uint16, rva uin
 	return 0, false
 }
 
+// computePEChecksum computes the standard Windows PE additive 16-bit fold + file-length checksum.
+func computePEChecksum(img []byte, checksumOff int) uint32 {
+	var sum uint64
+	n := len(img)
+	for i := 0; i+1 < n; i += 2 {
+		if i == checksumOff || i == checksumOff+2 {
+			continue
+		}
+		sum += uint64(binary.LittleEndian.Uint16(img[i : i+2]))
+	}
+	if n&1 != 0 {
+		sum += uint64(img[n-1])
+	}
+	for sum > 0xFFFF {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	sum += uint64(n)
+	return uint32(sum)
+}
+
 // updatePEChecksum writes the standard Windows PE additive 16-bit fold + file-length checksum.
 func updatePEChecksum(img []byte, peOffset uint32) {
 	checksumOff := int(peOffset) + peSignatureSize + coffFileHeaderSize + 64
 	if checksumOff+4 > len(img) {
 		return
 	}
-	binary.LittleEndian.PutUint32(img[checksumOff:checksumOff+4], 0)
-	var sum uint64
-	for i := 0; i < len(img); i += 2 {
-		if i == checksumOff || i == checksumOff+2 {
-			continue
-		}
-		var word uint16
-		if i+1 < len(img) {
-			word = binary.LittleEndian.Uint16(img[i : i+2])
-		} else {
-			word = uint16(img[i])
-		}
-		sum += uint64(word)
-		sum = (sum & 0xFFFF) + (sum >> 16)
+	binary.LittleEndian.PutUint32(img[checksumOff:checksumOff+4], computePEChecksum(img, checksumOff))
+}
+
+// verifyPEChecksum verifies the stored PE OptionalHeader CheckSum matches img.
+func verifyPEChecksum(img []byte, peOffset uint32) error {
+	checksumOff := int(peOffset) + peSignatureSize + coffFileHeaderSize + 64
+	if checksumOff+4 > len(img) {
+		return fmt.Errorf("PE checksum offset %#x out of bounds (%d)", checksumOff, len(img))
 	}
-	sum = (sum & 0xFFFF) + (sum >> 16)
-	sum += uint64(len(img))
-	binary.LittleEndian.PutUint32(img[checksumOff:checksumOff+4], uint32(sum))
+	stored := binary.LittleEndian.Uint32(img[checksumOff : checksumOff+4])
+	if stored == 0 {
+		return nil
+	}
+	want := computePEChecksum(img, checksumOff)
+	if stored != want {
+		return fmt.Errorf("PE checksum mismatch (stored=%#08x, computed=%#08x)", stored, want)
+	}
+	return nil
 }
 
 func validatePE(img []byte) error {
