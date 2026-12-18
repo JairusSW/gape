@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 )
 
 const (
@@ -140,11 +141,13 @@ func (r *lzmaRangeEnc) flush() {
 }
 
 type lzmaLenModel struct {
-	choice  uint16
-	choice2 uint16
-	low     [4][8]uint16
-	mid     [4][8]uint16
-	high    [256]uint16
+	choice   uint16
+	choice2  uint16
+	low      [4][8]uint16
+	mid      [4][8]uint16
+	high     [256]uint16
+	prices   [4][lzmaMaxMatch + 1]uint32
+	counters [4]uint32
 }
 
 func (lm *lzmaLenModel) init() {
@@ -159,6 +162,27 @@ func (lm *lzmaLenModel) init() {
 	for i := range lm.high {
 		lm.high[i] = lzmaProbInit
 	}
+	for ps := uint32(0); ps < 4; ps++ {
+		lm.updateTable(ps)
+	}
+}
+
+func (lm *lzmaLenModel) updateTable(posState uint32) {
+	a0 := lzmaPrice0(lm.choice)
+	a1 := lzmaPrice1(lm.choice)
+	b0 := a1 + lzmaPrice0(lm.choice2)
+	b1 := a1 + lzmaPrice1(lm.choice2)
+	p := &lm.prices[posState]
+	for i := uint32(0); i < 8; i++ {
+		p[i+2] = a0 + treePrice(lm.low[posState][:], 3, i)
+	}
+	for i := uint32(0); i < 8; i++ {
+		p[i+10] = b0 + treePrice(lm.mid[posState][:], 3, i)
+	}
+	for i := uint32(0); i < lzmaMaxMatch-17; i++ {
+		p[i+18] = b1 + treePrice(lm.high[:], 8, i)
+	}
+	lm.counters[posState] = 8
 }
 
 func (lm *lzmaLenModel) encode(rc *lzmaRangeEnc, length uint32, posState uint32) {
@@ -175,17 +199,14 @@ func (lm *lzmaLenModel) encode(rc *lzmaRangeEnc, length uint32, posState uint32)
 		rc.encodeBit(&lm.choice2, 1)
 		rc.encodeTree(lm.high[:], 8, l-16)
 	}
+	lm.counters[posState]--
+	if lm.counters[posState] == 0 {
+		lm.updateTable(posState)
+	}
 }
 
 func (lm *lzmaLenModel) price(length uint32, posState uint32) uint32 {
-	l := length - 2
-	if l < 8 {
-		return lzmaPrice0(lm.choice) + treePrice(lm.low[posState][:], 3, l)
-	}
-	if l < 16 {
-		return lzmaPrice1(lm.choice) + lzmaPrice0(lm.choice2) + treePrice(lm.mid[posState][:], 3, l-8)
-	}
-	return lzmaPrice1(lm.choice) + lzmaPrice1(lm.choice2) + treePrice(lm.high[:], 8, l-16)
+	return lm.prices[posState][length]
 }
 
 func treePrice(probs []uint16, bits int, sym uint32) uint32 {
@@ -215,43 +236,28 @@ func lzmaPosSlot(dist uint32) uint32 {
 	if dist < 4 {
 		return dist
 	}
-	v := dist
-	var n uint32
-	if v >= 1<<16 {
-		n += 16
-		v >>= 16
-	}
-	if v >= 1<<8 {
-		n += 8
-		v >>= 8
-	}
-	if v >= 1<<4 {
-		n += 4
-		v >>= 4
-	}
-	if v >= 1<<2 {
-		n += 2
-		v >>= 2
-	}
-	if v >= 1<<1 {
-		n++
-	}
+	n := uint32(bits.Len32(dist) - 1)
 	return (n << 1) + ((dist >> (n - 1)) & 1)
 }
 
 type lzmaModel struct {
-	isMatch    [lzmaNumStates][4]uint16
-	isRep      [lzmaNumStates]uint16
-	isRepG0    [lzmaNumStates]uint16
-	isRepG1    [lzmaNumStates]uint16
-	isRepG2    [lzmaNumStates]uint16
-	isRep0Long [lzmaNumStates][4]uint16
-	posSlot    [4][64]uint16
-	specPos    [128]uint16
-	align      [16]uint16
-	matchLen   lzmaLenModel
-	repLen     lzmaLenModel
-	litProbs   [768 << lzmaLC]uint16
+	isMatch       [lzmaNumStates][4]uint16
+	isRep         [lzmaNumStates]uint16
+	isRepG0       [lzmaNumStates]uint16
+	isRepG1       [lzmaNumStates]uint16
+	isRepG2       [lzmaNumStates]uint16
+	isRep0Long    [lzmaNumStates][4]uint16
+	posSlot       [4][64]uint16
+	specPos       [128]uint16
+	align         [16]uint16
+	matchLen      lzmaLenModel
+	repLen        lzmaLenModel
+	litProbs      [768 << lzmaLC]uint16
+	posSlotPrices [4][64]uint32
+	distPrices    [4][128]uint32
+	alignPrices   [16]uint32
+	distPriceCnt  uint32
+	alignPriceCnt uint32
 }
 
 func (m *lzmaModel) init() {
@@ -281,6 +287,42 @@ func (m *lzmaModel) init() {
 	for i := range m.litProbs {
 		m.litProbs[i] = lzmaProbInit
 	}
+	m.updateDistPrices()
+	m.updateAlignPrices()
+}
+
+func (m *lzmaModel) updateAlignPrices() {
+	for i := uint32(0); i < 16; i++ {
+		m.alignPrices[i] = revTreePrice(m.align[:], 4, i)
+	}
+	m.alignPriceCnt = 8
+}
+
+func (m *lzmaModel) updateDistPrices() {
+	var temp [128]uint32
+	for dist := uint32(4); dist < 128; dist++ {
+		slot := lzmaPosSlot(dist)
+		numBits := int((slot >> 1) - 1)
+		base := (2 | (slot & 1)) << uint(numBits)
+		temp[dist] = revTreePrice(m.specPos[base-slot:], numBits, dist-base)
+	}
+	for ls := 0; ls < 4; ls++ {
+		for slot := uint32(0); slot < 64; slot++ {
+			p := treePrice(m.posSlot[ls][:], 6, slot)
+			if slot >= 14 {
+				p += ((slot >> 1) - 5) << lzmaPriceShift
+			}
+			m.posSlotPrices[ls][slot] = p
+		}
+		for dist := uint32(0); dist < 4; dist++ {
+			m.distPrices[ls][dist] = m.posSlotPrices[ls][dist]
+		}
+		for dist := uint32(4); dist < 128; dist++ {
+			slot := lzmaPosSlot(dist)
+			m.distPrices[ls][dist] = m.posSlotPrices[ls][slot] + temp[dist]
+		}
+	}
+	m.distPriceCnt = 16
 }
 
 func (m *lzmaModel) literalPrice(state uint32, prevByte, curByte, matchByte byte) uint32 {
@@ -346,18 +388,10 @@ func (m *lzmaModel) distPrice(dist uint32, length uint32) uint32 {
 	if lenState > 3 {
 		lenState = 3
 	}
-	slot := lzmaPosSlot(dist)
-	price := treePrice(m.posSlot[lenState][:], 6, slot)
-	if slot < 4 {
-		return price
+	if dist < 128 {
+		return m.distPrices[lenState][dist]
 	}
-	numBits := int((slot >> 1) - 1)
-	base := (2 | (slot & 1)) << uint(numBits)
-	rem := dist - base
-	if slot < 14 {
-		return price + revTreePrice(m.specPos[base-slot:], numBits, rem)
-	}
-	return price + uint32(numBits-4)*(1<<lzmaPriceShift) + revTreePrice(m.align[:], 4, rem&15)
+	return m.posSlotPrices[lenState][lzmaPosSlot(dist)] + m.alignPrices[dist&15]
 }
 
 func (m *lzmaModel) encodeDist(rc *lzmaRangeEnc, dist uint32, length uint32) {
@@ -367,17 +401,24 @@ func (m *lzmaModel) encodeDist(rc *lzmaRangeEnc, dist uint32, length uint32) {
 	}
 	slot := lzmaPosSlot(dist)
 	rc.encodeTree(m.posSlot[lenState][:], 6, slot)
-	if slot < 4 {
-		return
+	if slot >= 4 {
+		numBits := int((slot >> 1) - 1)
+		base := (2 | (slot & 1)) << uint(numBits)
+		rem := dist - base
+		if slot < 14 {
+			rc.encodeRevTree(m.specPos[base-slot:], numBits, rem)
+		} else {
+			rc.encodeDirect(rem>>4, numBits-4)
+			rc.encodeRevTree(m.align[:], 4, rem&15)
+			m.alignPriceCnt--
+			if m.alignPriceCnt == 0 {
+				m.updateAlignPrices()
+			}
+		}
 	}
-	numBits := int((slot >> 1) - 1)
-	base := (2 | (slot & 1)) << uint(numBits)
-	rem := dist - base
-	if slot < 14 {
-		rc.encodeRevTree(m.specPos[base-slot:], numBits, rem)
-	} else {
-		rc.encodeDirect(rem>>4, numBits-4)
-		rc.encodeRevTree(m.align[:], 4, rem&15)
+	m.distPriceCnt--
+	if m.distPriceCnt == 0 {
+		m.updateDistPrices()
 	}
 }
 
@@ -585,8 +626,8 @@ func lzma1EncodeRawFast(src []byte) ([]byte, byte, error) {
 		cur := int(h4[hash4(src[pos:])])
 		for steps := 0; cur >= 0 && steps < maxChain; steps++ {
 			if cur < pos {
-				if binary.LittleEndian.Uint32(src[cur:]) == w0 &&
-					(maxLen >= rem || src[cur+maxLen] == src[pos+maxLen]) {
+				if (maxLen >= rem || src[cur+maxLen] == src[pos+maxLen]) &&
+					binary.LittleEndian.Uint32(src[cur:]) == w0 {
 					ml := 4 + commonMatchLen(src, cur+4, pos+4, rem-4)
 					if ml > maxLen {
 						dist := uint32(pos - cur - 1)
