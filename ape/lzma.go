@@ -18,6 +18,8 @@ const (
 	glzmMagic      = 0x4D5A4C47 // "GLZM" little-endian
 	glzmHeaderSize = 8
 	glzmEntrySize  = 12
+	glzmMaxFrames  = 4
+	glzmMaxRawSize = 512 << 20
 )
 
 // lzma1EncodeRaw compresses a single chunk using gape's pure-Go optimal-DP
@@ -33,7 +35,7 @@ func lzma1DecodeRaw(comp []byte, rawLen int, prop byte) ([]byte, error) {
 // packGLZM encodes chunks in parallel into a GLZM multi-frame LZMA1 container.
 func packGLZM(chunks [][]byte) ([]byte, error) {
 	n := len(chunks)
-	if n == 0 || n > 8 {
+	if n == 0 || n > glzmMaxFrames {
 		return nil, fmt.Errorf("lzma: invalid frame count %d", n)
 	}
 	compFrames := make([][]byte, n)
@@ -105,7 +107,7 @@ func decompressLZMA(data []byte, sizeHint int64) ([]byte, error) {
 		return nil, errors.New("lzma: invalid GLZM magic")
 	}
 	n := int(binary.LittleEndian.Uint32(data[4:8]))
-	if n <= 0 || n > 8 {
+	if n <= 0 || n > glzmMaxFrames {
 		return nil, fmt.Errorf("lzma: invalid GLZM frame count %d", n)
 	}
 	dataStart := glzmHeaderSize + n*glzmEntrySize
@@ -114,31 +116,36 @@ func decompressLZMA(data []byte, sizeHint int64) ([]byte, error) {
 	}
 
 	type frameDesc struct {
-		compOff int
-		compLen int
-		rawLen  int
+		compOff int64
+		compLen int64
+		rawLen  int64
 		prop    byte
 	}
 	frames := make([]frameDesc, n)
-	off := dataStart
+	off := int64(dataStart)
+	dataLen := int64(len(data))
+	maxRaw := int64(glzmMaxRawSize)
+	if sizeHint > 0 {
+		// Allow EXDiff streams up to 2x sizeHint + 64 MiB (clamped to 512 MiB).
+		if capHint := sizeHint*2 + (64 << 20); capHint > 0 && capHint < maxRaw {
+			maxRaw = capHint
+		}
+	}
 	var totalRaw int64
 	for i := 0; i < n; i++ {
 		tp := glzmHeaderSize + i*glzmEntrySize
-		cl := int(binary.LittleEndian.Uint32(data[tp : tp+4]))
-		rl := int(binary.LittleEndian.Uint32(data[tp+4 : tp+8]))
+		cl := int64(binary.LittleEndian.Uint32(data[tp : tp+4]))
+		rl := int64(binary.LittleEndian.Uint32(data[tp+4 : tp+8]))
 		pr := byte(binary.LittleEndian.Uint32(data[tp+8 : tp+12]))
-		if cl < 5 || rl < 0 || off+cl > len(data) {
+		if cl < 5 || cl > dataLen-off || rl > maxRaw-totalRaw {
 			return nil, errors.New("lzma: invalid GLZM frame bounds")
 		}
 		frames[i] = frameDesc{compOff: off, compLen: cl, rawLen: rl, prop: pr}
 		off += cl
-		totalRaw += int64(rl)
+		totalRaw += rl
 	}
-	if off != len(data) {
+	if off != dataLen {
 		return nil, errors.New("lzma: trailing bytes after GLZM frames")
-	}
-	if sizeHint > 0 && totalRaw > (512<<20) {
-		return nil, fmt.Errorf("lzma: decoded size %d exceeds limit", totalRaw)
 	}
 
 	out := make([]byte, totalRaw)
@@ -147,16 +154,16 @@ func decompressLZMA(data []byte, sizeHint int64) ([]byte, error) {
 	var dstOff int64
 	for i, f := range frames {
 		myDstOff := dstOff
-		dstOff += int64(f.rawLen)
+		dstOff += f.rawLen
 		wg.Add(1)
 		go func(idx int, fd frameDesc, dOff int64) {
 			defer wg.Done()
-			dec, err := lzma1DecodeRaw(data[fd.compOff:fd.compOff+fd.compLen], fd.rawLen, fd.prop)
+			dec, err := lzma1DecodeRaw(data[fd.compOff:fd.compOff+fd.compLen], int(fd.rawLen), fd.prop)
 			if err != nil {
 				errs[idx] = err
 				return
 			}
-			copy(out[dOff:dOff+int64(fd.rawLen)], dec)
+			copy(out[dOff:dOff+fd.rawLen], dec)
 		}(i, f, myDstOff)
 	}
 	wg.Wait()

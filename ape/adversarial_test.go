@@ -11,6 +11,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -300,6 +301,135 @@ func TestBIOSOnlyAndWindowsOnlyPackVerify(t *testing.T) {
 			if _, err := Verify(tp); err == nil {
 				t.Fatal("expected Verify to reject tampered extra asset")
 			}
+		}
+	}
+}
+
+// TestLinuxARM64LoaderPageAlignment64K ensures embedded linux/arm64 native loaders
+// never place two PT_LOAD segments within the same 64 KiB page (which would crash
+// on 16 KiB Raspberry Pi 5 / Asahi Linux and 64 KiB RHEL/Graviton kernels).
+func TestLinuxARM64LoaderPageAlignment64K(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gz   []byte
+	}{
+		{"linux_arm64_zstd", linuxARM64LoaderGZ},
+		{"linux_arm64_lzma", linuxARM64LZMALoaderGZ},
+	} {
+		raw, err := gunzipBytes(tc.gz)
+		if err != nil {
+			t.Fatalf("%s gunzip: %v", tc.name, err)
+		}
+		ef, err := elf.NewFile(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s elf.NewFile: %v", tc.name, err)
+		}
+		var loads []*elf.Prog
+		for _, p := range ef.Progs {
+			if p.Type == elf.PT_LOAD {
+				loads = append(loads, p)
+			}
+		}
+		const page64k = uint64(65536)
+		for i := 0; i < len(loads); i++ {
+			loA := loads[i].Vaddr &^ (page64k - 1)
+			hiA := (loads[i].Vaddr + loads[i].Memsz + page64k - 1) &^ (page64k - 1)
+			for j := i + 1; j < len(loads); j++ {
+				loB := loads[j].Vaddr &^ (page64k - 1)
+				hiB := (loads[j].Vaddr + loads[j].Memsz + page64k - 1) &^ (page64k - 1)
+				if !(hiA <= loB || loA >= hiB) {
+					t.Fatalf("%s: PT_LOAD[%d] (%#x..%#x) and PT_LOAD[%d] (%#x..%#x) collide on 64 KiB page boundary",
+						tc.name, i, loads[i].Vaddr, loads[i].Vaddr+loads[i].Memsz, j, loads[j].Vaddr, loads[j].Vaddr+loads[j].Memsz)
+				}
+			}
+		}
+		_ = ef.Close()
+	}
+}
+
+// TestCorruptLZMAAndEXDiffRejectCleanly checks that crafted/truncated LZMA1, GLZM,
+// and GXDF streams return errors cleanly without panicking or allocating huge buffers.
+func TestCorruptLZMAAndEXDiffRejectCleanly(t *testing.T) {
+	// 1. Truncated 5-byte zero LZMA1 stream must not silently decode to zeros.
+	if _, err := lzma1DecodeRaw([]byte{0, 0, 0, 0, 0}, 1024, lzmaPropByte); err == nil {
+		t.Fatal("expected truncated 5-byte LZMA1 stream to fail")
+	}
+
+	// 2. Crafted GLZM claiming huge rawLen with sizeHint=0 must fail without OOM.
+	var glzm [glzmHeaderSize + glzmEntrySize + 5]byte
+	binary.LittleEndian.PutUint32(glzm[0:4], glzmMagic)
+	binary.LittleEndian.PutUint32(glzm[4:8], 1)
+	binary.LittleEndian.PutUint32(glzm[8:12], 5)
+	binary.LittleEndian.PutUint32(glzm[12:16], 0x7FFFFFFF)
+	binary.LittleEndian.PutUint32(glzm[16:20], lzmaPropByte)
+	if _, err := decompressLZMA(glzm[:], 0); err == nil {
+		t.Fatal("expected oversized GLZM with sizeHint=0 to fail")
+	}
+
+	// 3. Overlapping GXDF chunks must fail contiguity check.
+	var gxdf [gxdfHeaderSize * 2]byte
+	for _, base := range []int{0, gxdfHeaderSize} {
+		binary.LittleEndian.PutUint32(gxdf[base:base+4], gxdfMagic)
+		binary.LittleEndian.PutUint32(gxdf[base+4:base+8], 0) // overlapping outOff=0
+		binary.LittleEndian.PutUint32(gxdf[base+8:base+12], 0)
+	}
+	if _, err := applyEXDiffStream(gxdf[:], []byte{1, 2, 3, 4}, 16); err == nil {
+		t.Fatal("expected overlapping/incomplete GXDF stream to fail")
+	}
+
+	// 4. Huge rawSize in applyEXDiffStream must fail without OOM.
+	if _, err := applyEXDiffStream(nil, nil, 1<<40); err == nil {
+		t.Fatal("expected huge rawSize in applyEXDiffStream to fail")
+	}
+}
+
+// TestRosetta2DarwinAMD64AssimilateOnARM64 verifies that on Apple Silicon, the universal
+// Darwin loader's #z:dx fallback applies x86-64 BCJ decode (not ARM64 BCJ decode!),
+// producing a byte-for-byte identical darwin/amd64 Mach-O executable.
+func TestRosetta2DarwinAMD64AssimilateOnARM64(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("apple silicon macOS only")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not found")
+	}
+	td := t.TempDir()
+	src := filepath.Join(td, "main.go")
+	if err := os.WriteFile(src, []byte("package main\nimport \"fmt\"\nfunc main(){ fmt.Println(\"rosetta-ok\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(td, "go.mod"), []byte("module rosettatest\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	x64Bin := filepath.Join(td, "darwin-amd64")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", x64Bin, ".")
+	cmd.Dir = td
+	cmd.Env = append(os.Environ(), "GOOS=darwin", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build darwin/amd64: %v\n%s", err, out)
+	}
+	wantBytes, err := os.ReadFile(x64Bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, comp := range []Compression{CompressionLZMA, CompressionZstd} {
+		apePath := filepath.Join(td, "rosetta-"+string(comp)+".com")
+		if _, err := PackToFile(apePath, []Payload{{OS: "darwin", Arch: "amd64", Data: wantBytes}}, Options{Compression: comp}); err != nil {
+			t.Fatalf("PackToFile(%s): %v", comp, err)
+		}
+		cacheDir := filepath.Join(td, "cache-"+string(comp))
+		assimilateCmd := exec.Command("/bin/sh", apePath, "--assimilate")
+		assimilateCmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		if out, err := assimilateCmd.CombinedOutput(); err != nil {
+			t.Fatalf("--assimilate (%s) failed: %v\n%s", comp, err, out)
+		}
+		gotBytes, err := os.ReadFile(apePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("Rosetta 2 darwin/amd64 (%s) assimilated bytes mismatch (len %d vs %d) — BCJ ISA mismatch!", comp, len(gotBytes), len(wantBytes))
 		}
 	}
 }

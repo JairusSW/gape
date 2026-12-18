@@ -17,6 +17,11 @@ FREESTANDING_CFLAGS = -Os -ffreestanding -nostdlib -static \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=4096,--image-base=0x70000000
 
+FREESTANDING_ARM64_CFLAGS = -Os -ffreestanding -nostdlib -static \
+	-fno-stack-protector -fno-asynchronous-unwind-tables \
+	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
+	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=65536,--image-base=0x70000000
+
 all: darwin linux freebsd windows lzma
 
 darwin: ../ape/loaders/darwin_universal.bin.gz
@@ -43,7 +48,7 @@ linux: ../ape/loaders/linux_amd64.bin.gz ../ape/loaders/linux_arm64.bin.gz
 
 ../ape/loaders/linux_arm64.bin.gz: loader_linux.c gape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
-	clang --target=aarch64-linux-gnu -fuse-ld=lld $(FREESTANDING_CFLAGS) -o ../ape/loaders/.linux_arm64.bin loader_linux.c
+	clang --target=aarch64-linux-gnu -fuse-ld=lld $(FREESTANDING_ARM64_CFLAGS) -o ../ape/loaders/.linux_arm64.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_arm64.bin > $@
 	rm -f ../ape/loaders/.linux_arm64.bin
 
@@ -87,6 +92,11 @@ LZMA_FREESTANDING_CFLAGS = -O2 -ffreestanding -nostdlib -static \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=4096,--image-base=0x70000000
 
+LZMA_FREESTANDING_ARM64_CFLAGS = -O2 -ffreestanding -nostdlib -static \
+	-fno-stack-protector -fno-asynchronous-unwind-tables \
+	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
+	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=65536,--image-base=0x70000000
+
 LZMA_DARWIN_CFLAGS = -O2 -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-stack-protector -fomit-frame-pointer \
 	-Wall -Wextra -Wl,-dead_strip,-S,-x
@@ -111,7 +121,7 @@ LZMA_DARWIN_CFLAGS = -O2 -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
 
 ../ape/loaders/linux_arm64_lzma.bin.gz: loader_linux.c gape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=aarch64-linux-gnu -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.linux_arm64_lzma.bin loader_linux.c
+	clang --target=aarch64-linux-gnu -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_ARM64_CFLAGS) -o ../ape/loaders/.linux_arm64_lzma.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_arm64_lzma.bin > $@
 	rm -f ../ape/loaders/.linux_arm64_lzma.bin
 

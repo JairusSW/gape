@@ -79,18 +79,41 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 		ctx = context.Background()
 	}
 	targets := opts.Targets
-	if len(targets) == 0 {
+	biosOnly := len(targets) == 0 && (opts.PackOptions.BIOS || len(opts.PackOptions.BIOSCode) > 0)
+	if len(targets) == 0 && !biosOnly {
 		targets = DefaultTargets()
 	}
+	seenTargets := make(map[ape.Target]bool, len(targets))
 	for _, t := range targets {
 		if err := ValidateTarget(t); err != nil {
 			return nil, err
 		}
+		if seenTargets[t] {
+			return nil, fmt.Errorf("gape: duplicate target %s", t)
+		}
+		seenTargets[t] = true
 	}
 
 	packages := opts.Packages
 	if len(packages) == 0 {
 		packages = []string{"."}
+	}
+
+	output := opts.Output
+	if output == "" {
+		output = defaultOutputName(opts.Dir, packages)
+	}
+
+	if biosOnly {
+		manifest, err := ape.PackToFile(output, nil, opts.PackOptions)
+		if err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(output)
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Output: output, Manifest: manifest, Size: st.Size()}, nil
 	}
 
 	toolName := "go"
@@ -105,11 +128,6 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	toolPath, err := exec.LookPath(toolName)
 	if err != nil {
 		return nil, fmt.Errorf("gape: %s toolchain not found on PATH: %w", toolName, err)
-	}
-
-	output := opts.Output
-	if output == "" {
-		output = defaultOutputName(opts.Dir, packages)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "gape-build-*")
@@ -403,12 +421,21 @@ func hasFlag(flags []string, prefix string) bool {
 	return false
 }
 
+func isInvalidOutputBase(base string) bool {
+	return base == "" || base == "." || base == ".." || base == "/" || base == string(filepath.Separator) || strings.HasSuffix(base, ":")
+}
+
 func defaultOutputName(dir string, pkgs []string) string {
 	name := ""
 	if len(pkgs) == 1 && pkgs[0] != "" && pkgs[0] != "." && pkgs[0] != "./..." {
 		cleaned := strings.TrimSuffix(pkgs[0], ".go")
 		base := filepath.Base(cleaned)
-		if base != "." && base != "/" && base != "" {
+		if isInvalidOutputBase(base) {
+			if abs, err := filepath.Abs(cleaned); err == nil {
+				base = filepath.Base(abs)
+			}
+		}
+		if !isInvalidOutputBase(base) {
 			name = base
 		}
 	}
@@ -416,12 +443,14 @@ func defaultOutputName(dir string, pkgs []string) string {
 		wd := dir
 		if wd == "" {
 			wd, _ = os.Getwd()
+		} else if abs, err := filepath.Abs(wd); err == nil {
+			wd = abs
 		}
 		if wd != "" {
 			name = filepath.Base(wd)
 		}
 	}
-	if name == "" || name == "." || name == "/" {
+	if isInvalidOutputBase(name) {
 		name = "app"
 	}
 	return name + ".com"
@@ -471,8 +500,12 @@ func stripTinyGoBinary(ctx context.Context, path string, t ape.Target) {
 	switch t.OS {
 	case "darwin":
 		if runtime.GOOS == "darwin" {
-			if strip, err := exec.LookPath("strip"); err == nil {
-				_ = exec.CommandContext(ctx, strip, "-x", path).Run()
+			strip, sErr := exec.LookPath("strip")
+			codesign, cErr := exec.LookPath("codesign")
+			if sErr == nil && cErr == nil {
+				if exec.CommandContext(ctx, strip, "-x", path).Run() == nil {
+					_ = exec.CommandContext(ctx, codesign, "-s", "-", "-f", path).Run()
+				}
 			}
 		}
 	case "linux", "freebsd", "openbsd", "netbsd":

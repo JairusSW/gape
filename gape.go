@@ -222,6 +222,15 @@ func WithCompression(comp Compression) BuildOption {
 	}
 }
 
+// WithFastWindows embeds the Windows PE uncompressed at offset 0 for 0.00ms
+// native Windows startup instead of using the compressed PE64 self-extractor.
+func WithFastWindows() BuildOption {
+	return func(c *buildConfig) error {
+		c.opts.PackOptions.FastWindows = true
+		return nil
+	}
+}
+
 // WithNoLoader disables embedding native fast-loaders (uses portable POSIX shell extraction).
 func WithNoLoader() BuildOption {
 	return func(c *buildConfig) error {
@@ -396,6 +405,15 @@ func PackBIOSMessage(msg string) PackOption {
 	return func(o *ape.Options) error {
 		o.BIOS = true
 		o.BIOSMessage = msg
+		return nil
+	}
+}
+
+// PackFastWindows embeds the Windows PE uncompressed at offset 0 for 0.00ms
+// native Windows startup instead of using the compressed PE64 self-extractor.
+func PackFastWindows() PackOption {
+	return func(o *ape.Options) error {
+		o.FastWindows = true
 		return nil
 	}
 }

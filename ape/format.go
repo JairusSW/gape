@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -390,6 +391,14 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		winArch = winPayload.Arch
 	}
 
+	hasUnixPrepared := false
+	for i := range prepared {
+		if prepared[i].os != "windows" {
+			hasUnixPrepared = true
+			break
+		}
+	}
+
 	// Pass 1: render stub with placeholder offsets to lock down exact byte length.
 	stubSpec := stubConfig{
 		heredocTag:     "gape_" + nonce,
@@ -400,7 +409,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		biosMessage:    opts.BIOSMessage,
 		controlFlags:   controlFlags,
 		autoAssimilate: opts.AutoAssimilate,
-		preserveAssets: len(opts.ExtraAssets) > 0 && len(prepared) > 0 && (controlFlags || opts.AutoAssimilate),
+		preserveAssets: len(opts.ExtraAssets) > 0 && hasUnixPrepared && (controlFlags || opts.AutoAssimilate),
 		loaderVersion:  loaderVersionForComp(comp),
 		entries:        makeStubEntries(prepared),
 	}
@@ -560,7 +569,7 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 				transformed[i] = bcjARM64Encode(prepared[i].rawData)
 				prepared[i].filter = FilterBCJARM64
 			case "amd64":
-				if len(peDict) == 0 {
+				if len(peDict) == 0 || winArch != "amd64" {
 					transformed[i] = bcjX86EncodeChunkedFor(prepared[i].rawData, prepared[i].compression)
 					prepared[i].filter = FilterBCJX86
 				} else {
@@ -914,16 +923,16 @@ func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []Manife
 			return nil, err
 		}
 		defer gr.Close()
-		var r io.Reader = gr
-		if entry.UncompressedSize > 0 {
-			r = io.LimitReader(gr, entry.UncompressedSize+1)
+		maxGzip := int64(glzmMaxRawSize)
+		if entry.UncompressedSize > 0 && entry.UncompressedSize < maxGzip {
+			maxGzip = entry.UncompressedSize
 		}
-		out, err := io.ReadAll(r)
+		out, err := io.ReadAll(io.LimitReader(gr, maxGzip+1))
 		if err != nil {
 			return nil, err
 		}
-		if entry.UncompressedSize > 0 && int64(len(out)) > entry.UncompressedSize {
-			return nil, fmt.Errorf("gzip payload exceeds declared uncompressed size %d", entry.UncompressedSize)
+		if int64(len(out)) > maxGzip {
+			return nil, fmt.Errorf("gzip payload exceeds declared uncompressed size %d", maxGzip)
 		}
 		return out, nil
 	case CompressionZstd, CompressionLZMA:
@@ -1103,8 +1112,11 @@ func Verify(path string) (*Manifest, error) {
 		}
 	}
 	if m.HasWindowsPE {
-		if m.PESize <= 0 || m.PESize > int64(len(data)) {
+		if m.PESize < dosHeaderSize || m.PESize > int64(len(data)) {
 			return nil, fmt.Errorf("ape: invalid PE size %d", m.PESize)
+		}
+		if gotOff := binary.LittleEndian.Uint32(data[0x3C:0x40]); gotOff != m.PEOffset {
+			return nil, fmt.Errorf("ape: manifest PE offset %#x does not match DOS e_lfanew %#x", m.PEOffset, gotOff)
 		}
 		if err := validatePE(data[:m.PESize]); err != nil {
 			return nil, fmt.Errorf("ape: invalid PE image: %w", err)

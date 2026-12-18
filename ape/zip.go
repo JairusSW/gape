@@ -224,8 +224,8 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 			return err
 		}
 		const name = ".gape/assets.zip"
-		extra := makeAlignExtra(int64(buf.Len()), len(name), zipPayloadAlign)
-		stub.assetOffset = int64(buf.Len() + 30 + len(name) + len(extra))
+		localHeaderStart := buf.Len()
+		extra := makeAlignExtra(int64(localHeaderStart), len(name), zipPayloadAlign)
 		stub.assetLength = int64(archive.Len())
 		w, err := zw.CreateRaw(&zip.FileHeader{
 			Name: name, Method: zip.Store, Extra: extra, CRC32: crc32.ChecksumIEEE(archive.Bytes()),
@@ -237,6 +237,16 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 		if _, err := archive.WriteTo(w); err != nil {
 			return err
 		}
+		if err := zw.Flush(); err != nil {
+			return err
+		}
+		raw := buf.Bytes()
+		if localHeaderStart+30 > len(raw) || binary.LittleEndian.Uint32(raw[localHeaderStart:localHeaderStart+4]) != zipLocalFileHeaderSig {
+			return fmt.Errorf("invalid local file header for %q", name)
+		}
+		nameLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+26 : localHeaderStart+28]))
+		extraLen := int(binary.LittleEndian.Uint16(raw[localHeaderStart+28 : localHeaderStart+30]))
+		stub.assetOffset = int64(localHeaderStart + 30 + nameLen + extraLen)
 	}
 
 	if err := writeAssets(zw, sorted, fixedTime); err != nil {

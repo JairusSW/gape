@@ -381,7 +381,7 @@ static int decompress_zstd_win(
     size_t rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
     if (ZSTD_isError(rn) || rn != out_len) return -1;
     if (bcj_x86) {
-        gape_bcj_x86_decode_at(out, out_len, 0);
+        gape_bcj_decode_chunked_isa(out, out_len, GAPE_BCJ_X86);
     }
     return 0;
 #endif
@@ -401,14 +401,22 @@ static DWORD section_prot(uint32_t ch) {
     return PAGE_NOACCESS;
 }
 
+static int rva_cstr_ok(const uint8_t *base, size_t img_size, uint64_t rva) {
+    if (rva >= img_size) return 0;
+    for (size_t i = (size_t)rva; i < img_size; i++) {
+        if (base[i] == 0) return 1;
+    }
+    return 0;
+}
+
 static int exec_pe_in_memory(
     const struct win_api *api,
     uint8_t *pe, size_t pe_len,
     void *file_view, HANDLE hmap, HANDLE hfile
 ) {
-    if (pe_len < 0x100 || rd16(pe) != 0x5A4Du) return -1;
+    if (pe_len < 0x108 || rd16(pe) != 0x5A4Du) return -1;
     uint32_t lfanew = rd32(pe + 0x3C);
-    if (lfanew > pe_len - 0x108) return -1;
+    if ((uint64_t)lfanew > pe_len - 0x108) return -1;
     const uint8_t *nt = pe + lfanew;
     if (rd32(nt) != 0x00004550u) return -1;
 
@@ -416,6 +424,7 @@ static int exec_pe_in_memory(
     uint16_t num_secs = rd16(nt + 6);
     uint16_t opt_size = rd16(nt + 20);
     if (machine != 0x8664u || opt_size < 0x70) return -1;
+    if ((uint64_t)lfanew + 24ULL + (uint64_t)opt_size > pe_len) return -1;
 
     const uint8_t *opt = nt + 24;
     if (rd16(opt) != 0x020Bu) return -1; /* PE32+ */
@@ -425,11 +434,13 @@ static int exec_pe_in_memory(
     uint32_t img_size   = rd32(opt + 0x38);
     uint32_t hdr_size   = rd32(opt + 0x3C);
     uint32_t num_dd     = rd32(opt + 0x6C);
-    if (img_size == 0 || hdr_size > pe_len || hdr_size > img_size) return -1;
+    uint32_t max_dd     = (uint32_t)(opt_size - 0x70) / 8u;
+    if (num_dd > max_dd) num_dd = max_dd;
+    if (img_size == 0 || entry_rva >= img_size || hdr_size > pe_len || hdr_size > img_size) return -1;
 
-    size_t secs_off = (size_t)(lfanew + 24 + opt_size);
-    if (secs_off + (size_t)num_secs * 40 > pe_len) return -1;
-    const uint8_t *secs = pe + secs_off;
+    uint64_t secs_off = (uint64_t)lfanew + 24ULL + (uint64_t)opt_size;
+    if (secs_off > pe_len || (uint64_t)num_secs * 40ULL > pe_len - secs_off) return -1;
+    const uint8_t *secs = pe + (size_t)secs_off;
 
     /* Try preferred ImageBase first, fall back to any address. */
     uint8_t *base = (uint8_t *)api->VirtualAlloc((LPVOID)(uintptr_t)pref_base, img_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -446,39 +457,45 @@ static int exec_pe_in_memory(
         uint32_t rsz  = rd32(sh + 0x10);
         uint32_t roff = rd32(sh + 0x14);
         if (rsz > 0) {
-            if ((uint64_t)roff + rsz > pe_len || (uint64_t)va + rsz > img_size) return -1;
+            if ((uint64_t)roff > pe_len || rsz > pe_len - roff ||
+                (uint64_t)va > img_size || rsz > img_size - va) return -1;
             memcpy(base + va, pe + roff, rsz);
         }
     }
 
     /* Apply base relocations if loaded away from preferred ImageBase. */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)pref_base;
-    if (delta != 0 && num_dd > 5) {
+    if (delta != 0) {
+        if (num_dd <= 5) return -1;
         uint32_t rel_rva = rd32(opt + 0x70 + 5 * 8);
         uint32_t rel_sz  = rd32(opt + 0x70 + 5 * 8 + 4);
-        if (rel_rva > 0 && rel_sz > 0 && (uint64_t)rel_rva + rel_sz <= img_size) {
-            size_t pos = 0;
-            while (pos + 8 <= rel_sz) {
-                const uint8_t *blk = base + rel_rva + pos;
-                uint32_t page_rva = rd32(blk);
-                uint32_t blk_sz   = rd32(blk + 4);
-                if (blk_sz < 8 || pos + blk_sz > rel_sz) break;
-                uint32_t count = (blk_sz - 8) / 2;
-                for (uint32_t j = 0; j < count; j++) {
-                    uint16_t ent = rd16(blk + 8 + j * 2);
-                    uint16_t typ = ent >> 12;
-                    uint16_t off = ent & 0x0FFFu;
-                    uint64_t target_rva = (uint64_t)page_rva + off;
-                    if (typ == IMAGE_REL_BASED_DIR64 && target_rva + 8 <= img_size) {
-                        uint64_t v = rd64(base + target_rva) + (uint64_t)delta;
-                        __builtin_memcpy(base + target_rva, &v, 8);
-                    } else if (typ == IMAGE_REL_BASED_HIGHLOW && target_rva + 4 <= img_size) {
-                        uint32_t v = rd32(base + target_rva) + (uint32_t)delta;
-                        __builtin_memcpy(base + target_rva, &v, 4);
-                    }
+        if (rel_rva == 0 || rel_sz == 0 || (uint64_t)rel_rva > img_size || rel_sz > img_size - rel_rva) {
+            return -1;
+        }
+        size_t pos = 0;
+        while (pos < rel_sz) {
+            if (rel_sz - pos < 8) return -1;
+            const uint8_t *blk = base + rel_rva + pos;
+            uint32_t page_rva = rd32(blk);
+            uint32_t blk_sz   = rd32(blk + 4);
+            if (blk_sz < 8 || blk_sz > rel_sz - pos) return -1;
+            uint32_t count = (blk_sz - 8) / 2;
+            for (uint32_t j = 0; j < count; j++) {
+                uint16_t ent = rd16(blk + 8 + (size_t)j * 2);
+                uint16_t typ = ent >> 12;
+                uint16_t off = ent & 0x0FFFu;
+                uint64_t target_rva = (uint64_t)page_rva + off;
+                if (typ == IMAGE_REL_BASED_DIR64) {
+                    if (target_rva > img_size || img_size - target_rva < 8) return -1;
+                    uint64_t v = rd64(base + target_rva) + (uint64_t)delta;
+                    __builtin_memcpy(base + target_rva, &v, 8);
+                } else if (typ == IMAGE_REL_BASED_HIGHLOW) {
+                    if (target_rva > img_size || img_size - target_rva < 4) return -1;
+                    uint32_t v = rd32(base + target_rva) + (uint32_t)delta;
+                    __builtin_memcpy(base + target_rva, &v, 4);
                 }
-                pos += blk_sz;
             }
+            pos += blk_sz;
         }
     }
 
@@ -486,27 +503,36 @@ static int exec_pe_in_memory(
     if (num_dd > 1) {
         uint32_t imp_rva = rd32(opt + 0x70 + 1 * 8);
         uint32_t imp_sz  = rd32(opt + 0x70 + 1 * 8 + 4);
-        if (imp_rva > 0 && imp_sz > 0 && (uint64_t)imp_rva + imp_sz <= img_size) {
+        if (imp_rva > 0 && imp_sz > 0) {
+            if ((uint64_t)imp_rva > img_size || imp_sz > img_size - imp_rva) return -1;
             for (size_t off = 0; off + 20 <= imp_sz; off += 20) {
                 const uint8_t *desc = base + imp_rva + off;
                 uint32_t orig_ft = rd32(desc + 0);
                 uint32_t name_rva = rd32(desc + 12);
                 uint32_t ft_rva  = rd32(desc + 16);
                 if (name_rva == 0 && ft_rva == 0) break;
+                if (!rva_cstr_ok(base, img_size, name_rva)) return -1;
                 HMODULE dll = api->LoadLibraryA((const char *)(base + name_rva));
                 if (!dll) return -1;
                 uint32_t ilt_rva = orig_ft ? orig_ft : ft_rva;
-                uint64_t *ilt = (uint64_t *)(base + ilt_rva);
-                uint64_t *iat = (uint64_t *)(base + ft_rva);
-                for (size_t k = 0; ilt[k] != 0; k++) {
+                for (size_t k = 0; ; k++) {
+                    uint64_t ilt_off = (uint64_t)ilt_rva + (uint64_t)k * 8ULL;
+                    uint64_t iat_off = (uint64_t)ft_rva  + (uint64_t)k * 8ULL;
+                    if (ilt_off > img_size || img_size - ilt_off < 8) return -1;
+                    if (iat_off > img_size || img_size - iat_off < 8) return -1;
+                    uint64_t thunk = rd64(base + ilt_off);
+                    if (thunk == 0) break;
                     void *fn;
-                    if (ilt[k] & (1ULL << 63)) {
-                        fn = api->GetProcAddress(dll, (const char *)(uintptr_t)(ilt[k] & 0xFFFFu));
+                    if (thunk & (1ULL << 63)) {
+                        fn = api->GetProcAddress(dll, (const char *)(uintptr_t)(thunk & 0xFFFFu));
                     } else {
-                        fn = api->GetProcAddress(dll, (const char *)(base + (ilt[k] & 0x7FFFFFFFu) + 2));
+                        uint64_t hn_rva = (thunk & 0x7FFFFFFFu) + 2ULL;
+                        if (!rva_cstr_ok(base, img_size, hn_rva)) return -1;
+                        fn = api->GetProcAddress(dll, (const char *)(base + hn_rva));
                     }
                     if (!fn) return -1;
-                    iat[k] = (uint64_t)(uintptr_t)fn;
+                    uint64_t fn_addr = (uint64_t)(uintptr_t)fn;
+                    __builtin_memcpy(base + iat_off, &fn_addr, 8);
                 }
             }
         }
@@ -516,9 +542,16 @@ static int exec_pe_in_memory(
     if (num_dd > 3 && api->RtlAddFunctionTable) {
         uint32_t exc_rva = rd32(opt + 0x70 + 3 * 8);
         uint32_t exc_sz  = rd32(opt + 0x70 + 3 * 8 + 4);
-        if (exc_rva > 0 && exc_sz >= 12 && (uint64_t)exc_rva + exc_sz <= img_size) {
+        if (exc_rva > 0 && exc_sz >= 12 && (uint64_t)exc_rva <= img_size && exc_sz <= img_size - exc_rva) {
             api->RtlAddFunctionTable(base + exc_rva, exc_sz / 12, (uint64_t)(uintptr_t)base);
         }
+    }
+
+    /* Capture TLS directory bounds before freeing temp PE buffer. */
+    uint32_t tls_rva = 0, tls_sz = 0;
+    if (num_dd > 9) {
+        tls_rva = rd32(opt + 0x70 + 9 * 8);
+        tls_sz  = rd32(opt + 0x70 + 9 * 8 + 4);
     }
 
     /* Apply final per-section memory protections. */
@@ -531,44 +564,43 @@ static int exec_pe_in_memory(
         uint32_t rsz = rd32(sh + 0x10);
         uint32_t ch  = rd32(sh + 0x24);
         uint32_t sz  = vsz > rsz ? vsz : rsz;
-        if (sz > 0 && (uint64_t)va + sz <= img_size) {
+        if (sz > 0 && (uint64_t)va <= img_size && sz <= img_size - va) {
             api->VirtualProtect(base + va, sz, section_prot(ch), &old_prot);
         }
     }
 
-    /* Invoke static TLS callbacks if present. */
-    if (num_dd > 9) {
-        uint32_t tls_rva = rd32(opt + 0x70 + 9 * 8);
-        uint32_t tls_sz  = rd32(opt + 0x70 + 9 * 8 + 4);
-        if (tls_rva > 0 && tls_sz >= 40 && (uint64_t)tls_rva + tls_sz <= img_size) {
-            uint64_t cb_va = rd64(base + tls_rva + 24);
-            if (cb_va) {
-                typedef void (*tls_cb_fn)(LPVOID, DWORD, LPVOID);
-                const uint64_t *cbs = (const uint64_t *)(uintptr_t)cb_va;
-                for (size_t k = 0; cbs[k] != 0; k++) {
-                    ((tls_cb_fn)(uintptr_t)cbs[k])(base, DLL_PROCESS_ATTACH, NULL);
-                }
-            }
-        }
-    }
-
-    /* Free temp decompression buffer and unmap APE file before transferring control. */
+    /* Free temp decompression buffer and unmap APE file before running TLS callbacks or entry. */
     api->VirtualFree(pe, 0, MEM_RELEASE);
     api->UnmapViewOfFile(file_view);
     api->CloseHandle(hmap);
     api->CloseHandle(hfile);
 
-    typedef void (*entry_fn)(void);
-    ((entry_fn)(base + entry_rva))();
-    api->ExitProcess(0);
+    /* Invoke static TLS callbacks if present and within image bounds. */
+    if (tls_rva > 0 && tls_sz >= 40 && (uint64_t)tls_rva <= img_size && tls_sz <= img_size - tls_rva) {
+        uint64_t cb_va = rd64(base + tls_rva + 24);
+        uintptr_t base_u = (uintptr_t)base;
+        if (cb_va >= base_u && cb_va < base_u + img_size) {
+            typedef void (*tls_cb_fn)(LPVOID, DWORD, LPVOID);
+            for (uint64_t p = cb_va; p + 8 <= (uint64_t)base_u + img_size; p += 8) {
+                uint64_t fn_va = rd64((const uint8_t *)(uintptr_t)p);
+                if (fn_va == 0) break;
+                if (fn_va < base_u || fn_va >= base_u + img_size) break;
+                ((tls_cb_fn)(uintptr_t)fn_va)(base, DLL_PROCESS_ATTACH, NULL);
+            }
+        }
+    }
+
+    typedef DWORD (*entry_fn)(void);
+    DWORD rc = ((entry_fn)(base + entry_rva))();
+    api->ExitProcess(rc);
     return 0;
 }
 
 static WCHAR g_path_buf[32768];
 
-void gape_win_entry(void) {
+DWORD gape_win_entry(void) {
     struct win_api api;
-    if (init_win_api(&api) != 0) return;
+    if (init_win_api(&api) != 0) return 125;
 
     DWORD plen = api.GetModuleFileNameW(NULL, g_path_buf, 32768);
     if (plen == 0 || plen >= 32768) api.ExitProcess(125);
@@ -602,6 +634,7 @@ void gape_win_entry(void) {
     struct gape_entry e;
     if (gape_parse_entry_key((const char *)view, hdr_len, TARGET_KEY, &e) != 0 ||
         e.comp != GAPE_ACTIVE_COMP || e.raw == 0 || e.len == 0 ||
+        e.dlen > 0 || (e.dflags & GAPE_FILTER_EXDIFF) != 0 ||
         e.off > (uint64_t)fsz || e.len > (uint64_t)fsz - e.off) {
         api.UnmapViewOfFile(view);
         api.CloseHandle(hmap);
@@ -628,4 +661,5 @@ void gape_win_entry(void) {
 
     exec_pe_in_memory(&api, decomp, (size_t)e.raw, (void *)view, hmap, hfile);
     api.ExitProcess(126);
+    return 126;
 }

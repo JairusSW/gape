@@ -323,3 +323,32 @@ func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.G
 		}
 	}
 }
+
+func TestBuildBIOSOnlyAndDuplicateTargetRejection(t *testing.T) {
+	// BIOS-only build must NOT fall back to DefaultTargets() or invoke go build.
+	outPath := filepath.Join(t.TempDir(), "boot.com")
+	res, err := Build(context.Background(), Options{
+		Output:      outPath,
+		GoTool:      "nonexistent-go-toolchain-should-not-be-invoked",
+		PackOptions: ape.Options{BIOS: true, BIOSMessage: "boot-only\r\n"},
+	})
+	if err != nil {
+		t.Fatalf("BIOS-only Build: %v", err)
+	}
+	if !res.Manifest.HasBIOS || res.Manifest.HasWindowsPE || len(res.Manifest.Entries) != 1 {
+		t.Fatalf("unexpected BIOS-only manifest: %+v", res.Manifest)
+	}
+
+	// Duplicate targets must be rejected before parallel compilation.
+	if _, err := Build(context.Background(), Options{
+		Output:  filepath.Join(t.TempDir(), "dup.com"),
+		Targets: []ape.Target{{OS: "linux", Arch: "amd64"}, {OS: "linux", Arch: "amd64"}},
+	}); err == nil || !strings.Contains(err.Error(), "duplicate target") {
+		t.Fatalf("expected duplicate target error, got %v", err)
+	}
+
+	// defaultOutputName must never return "...com" for "..".
+	if got := defaultOutputName("", []string{".."}); got == "...com" || got == "..com" {
+		t.Fatalf("defaultOutputName(..) returned invalid name %q", got)
+	}
+}

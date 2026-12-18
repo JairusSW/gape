@@ -1253,6 +1253,7 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 	}
 
 	cur := 5
+	overrun := 0
 	rng := uint32(0xFFFFFFFF)
 	code := uint32(src[1])<<24 | uint32(src[2])<<16 | uint32(src[3])<<8 | uint32(src[4])
 
@@ -1276,6 +1277,8 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 			if cur < len(src) {
 				nb = src[cur]
 				cur++
+			} else {
+				overrun++
 			}
 			code = (code << 8) | uint32(nb)
 		}
@@ -1319,7 +1322,7 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 			lpTab := litProbs[768*litIdx:]
 			sym := uint32(1)
 			if state >= 7 {
-				if int(rep0) > pos {
+				if uint64(rep0) > uint64(pos) {
 					return nil, errors.New("lzma: invalid rep0 in literal match")
 				}
 				matchB := uint32(dst[pos-int(rep0)])
@@ -1355,7 +1358,7 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 			isRepBranch = true
 			if getBit(&isRepG0[state]) == 0 {
 				if getBit(&isRep0Long[state][posState]) == 0 {
-					if int(rep0) > pos {
+					if uint64(rep0) > uint64(pos) {
 						return nil, errors.New("lzma: invalid shortRep0 distance")
 					}
 					dst[pos] = dst[pos-int(rep0)]
@@ -1419,6 +1422,8 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 							if cur < len(src) {
 								nb = src[cur]
 								cur++
+							} else {
+								overrun++
 							}
 							code = (code << 8) | uint32(nb)
 						}
@@ -1432,7 +1437,10 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 			}
 		}
 
-		if rep0 == 0 || int(rep0) > pos || int(length) > rawLen-pos {
+		if overrun > 4 {
+			return nil, errors.New("lzma: truncated stream")
+		}
+		if rep0 == 0 || uint64(rep0) > uint64(pos) || uint64(length) > uint64(rawLen-pos) {
 			return nil, errors.New("lzma: corrupt match bounds")
 		}
 		for i := uint32(0); i < length; i++ {
@@ -1440,7 +1448,7 @@ func lzma1DecodeRawFast(src []byte, rawLen int, prop byte) ([]byte, error) {
 			pos++
 		}
 	}
-	if pos != rawLen {
+	if pos != rawLen || overrun > 4 {
 		return nil, errors.New("lzma: truncated stream")
 	}
 	return dst, nil

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 )
 
 // Captured at package init before user code can call os.Chdir.
@@ -53,18 +54,38 @@ func init() {
 	// A plain POSIX shell cannot set argv[0]. The bootstrap supplies the path
 	// of the APE and the extracted executable it launched.
 	if cached := os.Getenv("GAPE_PAYLOAD"); cached != "" {
-		if abs, err := filepath.Abs(cached); err == nil && (abs == initExePath || abs == initArg0Path) {
+		if sameExecutablePath(cached, initExePath) || sameExecutablePath(cached, initArg0Path) {
 			if source := os.Getenv("GAPE_SOURCE"); source != "" {
 				initSourcePath, _ = filepath.Abs(source)
 			}
 		}
 	}
+}
 
+func sameExecutablePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil && absA == absB {
+		return true
+	}
+	fiA, errA := os.Stat(a)
+	fiB, errB := os.Stat(b)
+	if errA == nil && errB == nil && os.SameFile(fiA, fiB) {
+		return true
+	}
+	realA, errA := filepath.EvalSymlinks(a)
+	realB, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && realA == realB
 }
 
 // FS wraps a zip.ReadCloser opened on an executable's PKZIP overlay.
 type FS struct {
-	rc *zip.ReadCloser
+	rc        *zip.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Open locates the running APE executable and mounts its embedded PKZIP archive
@@ -106,30 +127,45 @@ var (
 
 // Open implements fs.FS.
 func (z *FS) Open(name string) (fs.File, error) {
+	if z == nil || z.rc == nil {
+		return nil, fs.ErrClosed
+	}
 	return z.rc.Open(name)
 }
 
 // ReadFile implements fs.ReadFileFS, reading the named file from the PKZIP archive.
 func (z *FS) ReadFile(name string) ([]byte, error) {
+	if z == nil || z.rc == nil {
+		return nil, fs.ErrClosed
+	}
 	return fs.ReadFile(z.rc, name)
 }
 
 // ReadDir implements fs.ReadDirFS, listing entries in the named directory.
 func (z *FS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if z == nil || z.rc == nil {
+		return nil, fs.ErrClosed
+	}
 	return fs.ReadDir(z.rc, name)
 }
 
 // Stat implements fs.StatFS, returning FileInfo for the named file or directory.
 func (z *FS) Stat(name string) (fs.FileInfo, error) {
+	if z == nil || z.rc == nil {
+		return nil, fs.ErrClosed
+	}
 	return fs.Stat(z.rc, name)
 }
 
-// Close releases the underlying file handle.
+// Close releases the underlying file handle. Safe to call multiple times.
 func (z *FS) Close() error {
 	if z == nil || z.rc == nil {
 		return nil
 	}
-	return z.rc.Close()
+	z.closeOnce.Do(func() {
+		z.closeErr = z.rc.Close()
+	})
+	return z.closeErr
 }
 
 func candidateSelfPaths() []string {

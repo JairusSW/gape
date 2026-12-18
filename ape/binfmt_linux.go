@@ -12,6 +12,8 @@ package ape
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 const (
@@ -28,6 +30,14 @@ func InstallBinfmt(loaderPath string) (string, error) {
 	if loaderPath == "" {
 		loaderPath = binfmtDefaultPath
 	}
+	absPath, err := filepath.Abs(loaderPath)
+	if err != nil {
+		return "", fmt.Errorf("ape: resolve binfmt loader path %q: %w", loaderPath, err)
+	}
+	if strings.ContainsAny(absPath, ":\r\n\x00") {
+		return "", fmt.Errorf("ape: invalid binfmt loader path %q (must not contain ':' or control characters)", absPath)
+	}
+	loaderPath = absPath
 	raw, err := HostLoaderBinary()
 	if err != nil {
 		return "", err

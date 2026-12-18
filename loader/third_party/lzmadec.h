@@ -48,7 +48,12 @@ struct gape_lzma_state {
 #define LZMA_NORM() do { \
     if (range < LZMA_TOP_VALUE) { \
         range <<= 8; \
-        code = (code << 8) | (cur < end ? *cur++ : 0u); \
+        if (cur < end) { \
+            code = (code << 8) | *cur++; \
+        } else { \
+            if (++overrun > 4u) return -1; \
+            code <<= 8; \
+        } \
     } \
 } while (0)
 
@@ -114,7 +119,7 @@ static int gape_lzma1_decode(
     uint32_t state = 0;
     uint32_t rep0 = 1, rep1 = 1, rep2 = 1, rep3 = 1;
     size_t pos = 0;
-    uint32_t ttt, bound;
+    uint32_t ttt, bound, overrun = 0;
 
     while (pos < dst_len) {
         uint32_t pos_state = (uint32_t)pos & pb_mask;

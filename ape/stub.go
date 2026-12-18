@@ -291,10 +291,16 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	if cfg.controlFlags {
 		b.WriteString("f=${GAPE_PASSTHROUGH:+x}${1:-}\n")
 	}
-	allUseLoader := len(cfg.entries) != 0
+	hasUnix := false
+	allUseLoader := true
 	for _, e := range cfg.entries {
+		if e.os == "windows" {
+			continue
+		}
+		hasUnix = true
 		allUseLoader = allUseLoader && e.hasLoader
 	}
+	allUseLoader = allUseLoader && hasUnix
 	ldrVer := cfg.loaderVersion
 	if ldrVer == "" {
 		ldrVer = LoaderVersion
@@ -321,7 +327,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	if cfg.autoAssimilate {
 		// A private hard link pins the source inode while another launch may replace
 		// the public path. Only create it for invocations that will assimilate.
-		b.WriteString("S=$s;k=$s.gape-src.$$;_u(){ rm -f \"$k\";}\n")
+		b.WriteString("S=$s;k=$s.gape-src.$$;_u(){ rm -f -- \"$k\";}\n")
 		condition := ""
 		if cfg.controlFlags {
 			condition = "[ \"x$f\" = x--assimilate ]"
@@ -330,7 +336,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 			condition += "||"
 		}
 		condition += "{ [ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ];}"
-		fmt.Fprintf(&b, "%s&&{ ln -L \"$s\" \"$k\" 2>/dev/null&&{ S=$k;trap _u 0;};[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
+		fmt.Fprintf(&b, "%s&&{ { ln -L -- \"$s\" \"$k\"||ln -- \"$s\" \"$k\";} 2>/dev/null&&{ S=$k;trap _u 0;trap '_u;exit 130' INT;trap '_u;exit 143' TERM;};[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
 	}
 	// 5. First-run / control-flag path: single `uname -sm` fork.
 	b.WriteString("um=$(uname -sm)\n")
@@ -434,25 +440,22 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	b.WriteString("[ \"$o$lo\" ]||{ echo \"$0: unsupported $um\">&2;exit 126;}\n")
 
 	if hasNonZstd {
-		b.WriteString("_x(){ if [ \"$cz\" = 1 ];then _d $o $l|gzip -dc;else _d $o $l;fi>\"$1\"&&chmod 755 \"$1\";}\n")
+		b.WriteString("_x(){ if [ \"$cz\" = 1 ];then _d $o $l|gzip -dc;else _d $o $l;fi>\"$1\"&&chmod -- 755 \"$1\";}\n")
 	}
 
 	// Ensure writable cache dir lazily.
-	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
+	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p -- \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
 	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-$(id -u 2>/dev/null||echo 0);_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
 	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", ldrVer)
 
 	// Bootstrap the gzip-compressed shared native fast-loader once per host.
 	if hasAnyLoader {
-		b.WriteString("[ \"$lo\" ]&&[ ! -x \"$L\" ]&&{ lp=$c/.l.$$;_d $lo $ll|gzip -dc>\"$lp\"&&chmod 755 \"$lp\"&&mv -f \"$lp\" \"$L\"||rm -f \"$lp\";}\n")
+		b.WriteString("[ \"$lo\" ]&&[ ! -x \"$L\" ]&&{ lp=$c/.l.$$;_d $lo $ll|gzip -dc>\"$lp\"&&chmod -- 755 \"$lp\"&&mv -f -- \"$lp\" \"$L\"||rm -f -- \"$lp\";}\n")
 	}
 
 	// Optional --assimilate and/or --auto-assimilate: replace self in-place with native executable.
-	if cfg.controlFlags || cfg.autoAssimilate {
+	if (cfg.controlFlags || cfg.autoAssimilate) && (hasAnyLoader || hasNonZstd) {
 		b.WriteString("_a(){ a=$s.gape.$$;")
-		if cfg.autoAssimilate {
-			b.WriteString("[ \"$S\" != \"$s\" ]||return 1;")
-		}
 		if hasAnyLoader && hasNonZstd {
 			fmt.Fprintf(&b, "case $cz in 2)\"$L\" --gape-assimilate \"%s\" \"$a\";;*)_x \"$a\";;esac", source)
 		} else if hasAnyLoader {
@@ -471,7 +474,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 			}
 			fmt.Fprintf(&b, "&&_d %s %s>>\"$a\"", off, size)
 		}
-		b.WriteString("&&mv -f \"$a\" \"$s\"&&return;rm -f \"$a\";return 1;}\n")
+		b.WriteString("&&mv -f -- \"$a\" \"$s\"&&return;rm -f -- \"$a\";return 1;}\n")
 		if cfg.controlFlags {
 			b.WriteString("[ \"x$f\" = x--assimilate ]&&{ _a&&exit||exit 1;}\n")
 		}
@@ -486,7 +489,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 
 	// Pure POSIX shell fallback (only emitted when non-Zstd targets exist).
 	if hasNonZstd {
-		b.WriteString("t=$c/p-$h/${s##*/};[ -x \"$t\" ]||{ mkdir -p \"${t%/*}\"&&_x \"$t.$$\"&&mv -f \"$t.$$\" \"$t\"||{ rm -f \"$t.$$\";exit 126;};}\n")
+		b.WriteString("t=$c/p-$h/${s##*/};[ -x \"$t\" ]||{ mkdir -p -- \"${t%/*}\"&&_x \"$t.$$\"&&mv -f -- \"$t.$$\" \"$t\"||{ rm -f -- \"$t.$$\";exit 126;};}\n")
 		b.WriteString("export GAPE_SOURCE=\"$s\" GAPE_PAYLOAD=\"$t\"\n")
 		b.WriteString("[ \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ]&&exec -a \"$0\" \"$t\" \"$@\";exec \"$t\" \"$@\"\n")
 	}

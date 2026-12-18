@@ -190,8 +190,8 @@ static void jump_elf(uint64_t entry, long *new_sp) {
         "xor %%rbp, %%rbp\n"
         "jmp *%1\n"
         :
-        : "r"(new_sp), "r"(entry)
-        : "memory"
+        : "S"(new_sp), "a"(entry)
+        : "rdx", "memory"
     );
     __builtin_unreachable();
 }
@@ -301,6 +301,8 @@ static inline long sys6(long n, long a1, long a2, long a3, long a4, long a5, lon
 
 __attribute__((noreturn))
 static void jump_elf(uint64_t entry, long *new_sp) {
+    register uint64_t r_entry __asm__("x16") = entry;
+    register long *r_sp __asm__("x17") = new_sp;
     __asm__ volatile(
         "mov sp, %0\n"
         "mov x0, #0\n"
@@ -308,7 +310,7 @@ static void jump_elf(uint64_t entry, long *new_sp) {
         "mov x30, #0\n"
         "br %1\n"
         :
-        : "r"(new_sp), "r"(entry)
+        : "r"(r_sp), "r"(r_entry)
         : "x0", "x30", "memory"
     );
     __builtin_unreachable();
@@ -441,14 +443,7 @@ static void zstd_frame_worker(void *arg) {
         return;
     }
 #endif
-    if (j->exdiff) {
-        size_t w = 0;
-        if (gape_exdiff_apply_chunk(j->final_out, j->final_out_len, j->dict, j->dict_len, j->dst, j->dst_len, j->bcj_arm64, &w) != 0) {
-            j->ok = 0;
-            return;
-        }
-        j->written = w;
-    } else if (j->bcj_arm64) {
+    if (!j->exdiff && j->bcj_arm64) {
         gape_bcj_decode_at(j->dst, j->dst_len, j->dst_off);
     }
     j->ok = 1;
@@ -463,6 +458,8 @@ static int decompress_zstd_buf(
     struct zstd_frame_job jobs[MAX_ZSTD_THREADS];
     int nframes = 0;
     size_t sp = 0, dp = 0;
+    size_t max_exdiff = (out_len < (256u << 20)) ? (out_len * 2 + (64u << 20)) : (512u << 20);
+    if (max_exdiff > (512u << 20)) max_exdiff = (512u << 20);
 
 #ifdef GAPE_USE_LZMA
     if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
@@ -476,7 +473,8 @@ static int decompress_zstd_buf(
         size_t cl = gape_rd32_le(ent + 0);
         size_t rl = gape_rd32_le(ent + 4);
         uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
-        if (cl < 5 || cl > src_len - sp || (!exdiff && rl > out_len - dp)) return -1;
+        size_t cap = exdiff ? max_exdiff : out_len;
+        if (cl < 5 || cl > src_len - sp || rl > cap - dp) return -1;
         jobs[i].src = src + sp;
         jobs[i].src_len = cl;
         jobs[i].dst = 0;
@@ -505,7 +503,8 @@ static int decompress_zstd_buf(
             break;
         }
         unsigned long long dcs = ZSTD_getFrameContentSize(src + sp, fcs);
-        if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR || (!exdiff && dcs > out_len - dp)) {
+        size_t cap = exdiff ? max_exdiff : out_len;
+        if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR || dcs > (unsigned long long)(cap - dp)) {
             nframes = 0;
             break;
         }
@@ -552,7 +551,6 @@ static int decompress_zstd_buf(
         }
         zstd_frame_worker(&jobs[0]);
         int all_ok = jobs[0].ok;
-        size_t total_written = jobs[0].written;
         for (int i = 1; i < nframes; i++) {
             if (spawned[i]) {
                 int v;
@@ -561,10 +559,15 @@ static int decompress_zstd_buf(
                 }
             }
             if (!jobs[i].ok) all_ok = 0;
-            total_written += jobs[i].written;
+        }
+        int rc = -1;
+        if (all_ok) {
+            rc = gape_exdiff_apply_stream(out, out_len, dict, dict_len,
+                                          (const uint8_t *)(uintptr_t)exbuf, dp,
+                                          bcj_arm64 ? GAPE_BCJ_HOST : GAPE_BCJ_NONE);
         }
         sys2(SYS_munmap, exbuf, (long)dp);
-        return (all_ok && total_written == out_len) ? 0 : -1;
+        return rc;
     }
 
     if (nframes >= 1 && sp == src_len && dp == out_len) {
@@ -616,7 +619,7 @@ static int decompress_zstd_buf(
     }
     if (ZSTD_isError(rn) || rn != out_len) return -1;
     if (bcj_arm64) {
-        gape_bcj_decode_at(out, out_len, 0);
+        gape_bcj_decode_chunked_isa(out, out_len, GAPE_BCJ_HOST);
     }
     return 0;
 #endif
@@ -646,6 +649,7 @@ static uint8_t *decompress_zstd_rec(
         } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
             struct gape_entry sub;
             if (hdr && gape_find_entry_by_off(hdr, hdr_len, e->doff, &sub)) {
+                if (sub.comp != GAPE_ACTIVE_COMP || sub.len != e->dlen || sub.raw != e->draw) return 0;
                 uint8_t *dm = decompress_zstd_rec(fbytes, file_size, &sub, hdr, hdr_len, 0, depth + 1);
                 if (!dm) return 0;
                 dict_map = (long)(uintptr_t)dm;
@@ -712,7 +716,7 @@ static void try_exec_elf_in_memory(
     if (eh.e_ident[4] != 2 || eh.e_ident[5] != 1) return;
     if (eh.e_type != ET_EXEC || eh.e_machine != HOST_EM) return;
     if (eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 || eh.e_phnum > 16) return;
-    if (eh.e_phoff + (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > len) return;
+    if (eh.e_phoff > len || (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > len - eh.e_phoff) return;
 
     Elf64_Phdr phdrs[16];
     if (mem_buf) {
@@ -755,7 +759,7 @@ static void try_exec_elf_in_memory(
         if (overlaps_loader(seg_lo, seg_hi, self_pc, self_sp)) return;
         if (mem_buf) {
             uint64_t mb_lo = (uint64_t)(uintptr_t)mem_buf;
-            uint64_t mb_hi = mb_lo + len;
+            uint64_t mb_hi = mb_lo + ((len + pmask) & ~pmask);
             if (!(seg_hi <= mb_lo || seg_lo >= mb_hi)) return;
         }
 
@@ -831,6 +835,11 @@ static void try_exec_elf_in_memory(
                     sys3(SYS_mprotect, (long)map_start, (long)(mem_map_end - map_start), prot);
                 }
             }
+#if defined(__aarch64__) || defined(__arm64__)
+            if (prot & PROT_EXEC) {
+                gape_flush_icache_arm64((void *)(uintptr_t)map_start, (size_t)(mem_map_end - map_start));
+            }
+#endif
         } else {
             if (ph->p_filesz > 0) {
                 uint64_t file_off = (off + ph->p_offset) & ~pmask;
@@ -845,6 +854,11 @@ static void try_exec_elf_in_memory(
                     if (map_prot != prot) {
                         sys3(SYS_mprotect, (long)map_start, (long)(file_map_end - map_start), prot);
                     }
+#if defined(__aarch64__) || defined(__arm64__)
+                    if (prot & PROT_EXEC) {
+                        gape_flush_icache_arm64((void *)(uintptr_t)map_start, (size_t)(file_map_end - map_start));
+                    }
+#endif
                 }
             } else {
                 file_map_end = map_start;
@@ -1047,6 +1061,15 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
         }
         if (arg_shift == 1) {
             /* Direct / binfmt_misc invocation on a gzip binary: delegate cleanly to /bin/sh. */
+            sys1(SYS_close, sfd);
+            exec_via_sh(argv, envp);
+        }
+        sys1(SYS_exit_group, 125);
+    }
+
+    /* Delegate unsupported compression modes (e.g. Zstd APE under LZMA binfmt_misc) to /bin/sh. */
+    if (e.comp != GAPE_COMP_NONE && e.comp != GAPE_ACTIVE_COMP) {
+        if (arg_shift == 1) {
             sys1(SYS_close, sfd);
             exec_via_sh(argv, envp);
         }

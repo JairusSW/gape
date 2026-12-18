@@ -222,3 +222,10 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		}
 	}
 }
+
+func TestPackRejectsUnknownFlagLookalike(t *testing.T) {
+	err := runPack([]string{"--no-loaders", "-o", filepath.Join(t.TempDir(), "out.com")})
+	if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("expected unknown flag error for --no-loaders, got: %v", err)
+	}
+}

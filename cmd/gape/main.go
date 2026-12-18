@@ -14,11 +14,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/JairusSW/gape/ape"
 	"github.com/JairusSW/gape/builder"
@@ -139,11 +141,12 @@ func runBuild(args []string) error {
 	// Flags that take a separate argument in `go build` / `tinygo build`.
 	valueGoFlags := map[string]bool{
 		"-C": true, "-tags": true, "-ldflags": true, "-gcflags": true, "-asmflags": true,
-		"-mod": true, "-modfile": true, "-overlay": true, "-p": true,
+		"-mod": true, "-modfile": true, "-overlay": true, "-p": true, "-toolexec": true,
 		"-pkgdir": true, "-compiler": true, "-gccgoflags": true, "-installsuffix": true,
 		"-buildmode": true, "-pgo": true, "-covermode": true,
 		"-coverpkg": true, "-opt": true, "-gc": true, "-scheduler": true,
 		"-target": true, "-stack-size": true, "-llvm-features": true,
+		"-panic": true, "-serial": true, "-programmer": true, "-size": true,
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -226,6 +229,8 @@ func runBuild(args []string) error {
 			compressSpec = args[i]
 		case strings.HasPrefix(arg, "--compress="):
 			compressSpec = strings.TrimPrefix(arg, "--compress=")
+		case strings.HasPrefix(arg, "-compress="):
+			compressSpec = strings.TrimPrefix(arg, "-compress=")
 		case arg == "--tinygo" || arg == "-tinygo":
 			tinygo = true
 		case arg == "--keep-symbols":
@@ -294,6 +299,12 @@ func runBuild(args []string) error {
 				return fmt.Errorf("invalid jobs count %q", arg)
 			}
 			jobs = n
+		case strings.HasPrefix(arg, "-j="):
+			n, err := strconv.Atoi(strings.TrimPrefix(arg, "-j="))
+			if err != nil || n < 1 {
+				return fmt.Errorf("invalid jobs count %q", arg)
+			}
+			jobs = n
 		case strings.HasPrefix(arg, "-"):
 			goFlags = append(goFlags, arg)
 			if valueGoFlags[arg] && !strings.Contains(arg, "=") {
@@ -327,7 +338,10 @@ func runBuild(args []string) error {
 		return err
 	}
 
-	res, err := builder.Build(context.Background(), builder.Options{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := builder.Build(ctx, builder.Options{
 		Packages:    pkgs,
 		Output:      output,
 		Targets:     sel.Targets,
@@ -397,6 +411,8 @@ func runPack(args []string) error {
 			compressSpec = args[i]
 		case strings.HasPrefix(arg, "--compress="):
 			compressSpec = strings.TrimPrefix(arg, "--compress=")
+		case strings.HasPrefix(arg, "-compress="):
+			compressSpec = strings.TrimPrefix(arg, "-compress=")
 		case arg == "--no-control-flags":
 			noControlFlags = true
 		case arg == "--auto-assimilate":
@@ -493,7 +509,7 @@ func runPack(args []string) error {
 			// Convenience shorthand: --linux-amd64 ./bin/foo
 			spec := strings.Replace(arg[2:], "-", "/", 1)
 			t, err := ape.ParseTarget(spec)
-			if err != nil {
+			if err != nil || (t.OS != "bios" && ape.ValidateTarget(t) != nil) {
 				return fmt.Errorf("unknown flag %q", arg)
 			}
 			if i+1 >= len(args) {
@@ -653,7 +669,7 @@ func runInspect(args []string) error {
 		delta := ""
 		if e.DictSize > 0 {
 			if e.DictCompressed {
-				delta = " [delta:zstd]"
+				delta = fmt.Sprintf(" [delta:%s]", e.Compression)
 			} else {
 				delta = " [delta:pe]"
 			}

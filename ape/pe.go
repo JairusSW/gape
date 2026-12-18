@@ -256,24 +256,26 @@ func computePEChecksum(img []byte, checksumOff int) uint32 {
 
 // updatePEChecksum writes the standard Windows PE additive 16-bit fold + file-length checksum.
 func updatePEChecksum(img []byte, peOffset uint32) {
-	checksumOff := int(peOffset) + peSignatureSize + coffFileHeaderSize + 64
-	if checksumOff+4 > len(img) {
+	checksumOff := int64(peOffset) + peSignatureSize + coffFileHeaderSize + 64
+	if checksumOff < 0 || checksumOff+4 > int64(len(img)) {
 		return
 	}
-	binary.LittleEndian.PutUint32(img[checksumOff:checksumOff+4], computePEChecksum(img, checksumOff))
+	off := int(checksumOff)
+	binary.LittleEndian.PutUint32(img[off:off+4], computePEChecksum(img, off))
 }
 
 // verifyPEChecksum verifies the stored PE OptionalHeader CheckSum matches img.
 func verifyPEChecksum(img []byte, peOffset uint32) error {
-	checksumOff := int(peOffset) + peSignatureSize + coffFileHeaderSize + 64
-	if checksumOff+4 > len(img) {
+	checksumOff := int64(peOffset) + peSignatureSize + coffFileHeaderSize + 64
+	if checksumOff < 0 || checksumOff+4 > int64(len(img)) {
 		return fmt.Errorf("PE checksum offset %#x out of bounds (%d)", checksumOff, len(img))
 	}
-	stored := binary.LittleEndian.Uint32(img[checksumOff : checksumOff+4])
+	off := int(checksumOff)
+	stored := binary.LittleEndian.Uint32(img[off : off+4])
 	if stored == 0 {
 		return nil
 	}
-	want := computePEChecksum(img, checksumOff)
+	want := computePEChecksum(img, off)
 	if stored != want {
 		return fmt.Errorf("PE checksum mismatch (stored=%#08x, computed=%#08x)", stored, want)
 	}
