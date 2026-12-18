@@ -189,6 +189,7 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 			CompressedSize:       int64(len(p.storedData)),
 			UncompressedSize:     p.uncompressedSize,
 			Compression:          p.compression,
+			Filter:               p.filter,
 			DictOffset:           p.dictOffset,
 			DictSize:             p.dictSize,
 			DictUncompressedSize: p.dictRawSize,

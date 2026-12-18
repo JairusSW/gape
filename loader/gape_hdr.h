@@ -36,8 +36,13 @@
 #define GAPE_COMP_GZIP 1
 #define GAPE_COMP_ZSTD 2
 
-#define GAPE_DICT_RAW  0
-#define GAPE_DICT_ZSTD 1
+#define GAPE_DICT_RAW          0
+#define GAPE_DICT_ZSTD         1
+#define GAPE_FILTER_BCJ_ARM64  2
+#define GAPE_FILTER_EXDIFF     4
+
+#define GAPE_GXDF_MAGIC        0x46445847u
+#define GAPE_GXDF_HDR_SIZE     24
 
 struct gape_entry {
     uint64_t off;
@@ -130,6 +135,154 @@ static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *ke
     for (int i = 0; i < 16; i++) e->hash[i] = p[50 + i];
     e->hash[16] = '\0';
     return 0;
+}
+
+/*
+ * Find a raw (non-Zstd) dictionary attached to the #z: entry whose payload starts at target_off.
+ * Enables 2-level dict chains (e.g. windows/amd64 PE -> darwin/arm64 -> linux/arm64) with zero
+ * extra header bytes. Returns 1 if found, 0 otherwise.
+ */
+static inline int gape_find_raw_dict_for_off(
+    const char *hdr, size_t n, uint64_t target_off, uint64_t *out_doff, uint64_t *out_dlen, int *out_exdiff
+) {
+    const char *end = hdr + n;
+    for (const char *cur = hdr; cur + 72 <= end; cur++) {
+        if ((cur == hdr || cur[-1] == '\n') && cur[0] == '#' && cur[1] == 'z' && cur[2] == ':' && cur[5] == ' ') {
+            const char *p = cur + 6;
+            uint64_t off = 0, doff = 0, dlen = 0;
+            if (gape_parse_hex_fixed(p + 0, 8, &off) == 0 && off == target_off &&
+                p[49] >= '0' && p[49] <= '9' &&
+                ((p[49] - '0') & GAPE_DICT_ZSTD) == GAPE_DICT_RAW &&
+                gape_parse_hex_fixed(p + 25, 8, &doff) == 0 &&
+                gape_parse_hex_fixed(p + 33, 8, &dlen) == 0 && dlen > 0) {
+                *out_doff = doff;
+                *out_dlen = dlen;
+                if (out_exdiff) *out_exdiff = ((p[49] - '0') & GAPE_FILTER_EXDIFF) != 0;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void gape_bcj_arm64_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+    size_t n = len & ~(size_t)3;
+    for (size_t i = 0; i < n; i += 4) {
+        size_t pos = base_off + i;
+        uint32_t ins;
+        __builtin_memcpy(&ins, buf + i, 4);
+        if ((ins & 0xFC000000u) == 0x94000000u) {
+            uint32_t abs = ins & 0x03FFFFFFu;
+            uint32_t imm = (abs - (uint32_t)(pos >> 2)) & 0x03FFFFFFu;
+            uint32_t out = (ins & 0xFC000000u) | imm;
+            __builtin_memcpy(buf + i, &out, 4);
+        } else if ((ins & 0x9F000000u) == 0x90000000u) {
+            uint32_t immlo = (ins >> 29) & 3u;
+            uint32_t immhi = (ins >> 5) & 0x7FFFFu;
+            uint32_t p = (immhi << 2) | immlo;
+            uint32_t imm = (p - (uint32_t)(pos >> 12)) & 0x1FFFFFu;
+            uint32_t out = (ins & 0x9F00001Fu) | ((imm & 3u) << 29) | (((imm >> 2) & 0x7FFFFu) << 5);
+            __builtin_memcpy(buf + i, &out, 4);
+        }
+    }
+}
+
+static inline uint32_t gape_rd32_le(const uint8_t *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+
+static inline int gape_exdiff_apply_chunk(
+    uint8_t *out, size_t total_out_len,
+    const uint8_t *old, size_t old_len,
+    const uint8_t *chunk, size_t chunk_len,
+    int bcj_arm64, size_t *out_written
+) {
+    if (chunk_len < GAPE_GXDF_HDR_SIZE) return -1;
+    uint32_t magic    = gape_rd32_le(chunk + 0);
+    uint32_t out_off  = gape_rd32_le(chunk + 4);
+    uint32_t out_len  = gape_rd32_le(chunk + 8);
+    uint32_t ctrl_cnt = gape_rd32_le(chunk + 12);
+    uint32_t diff_len = gape_rd32_le(chunk + 16);
+    uint32_t ext_len  = gape_rd32_le(chunk + 20);
+    if (magic != GAPE_GXDF_MAGIC) return -1;
+    if ((uint64_t)out_off + (uint64_t)out_len > total_out_len) return -1;
+    uint64_t ctrl_bytes = (uint64_t)ctrl_cnt * 12ULL;
+    uint64_t need = (uint64_t)GAPE_GXDF_HDR_SIZE + ctrl_bytes + (uint64_t)diff_len + (uint64_t)ext_len;
+    if (need > chunk_len) return -1;
+
+    const uint8_t *ctrl  = chunk + GAPE_GXDF_HDR_SIZE;
+    const uint8_t *diff  = ctrl + ctrl_bytes;
+    const uint8_t *extra = diff + diff_len;
+
+    uint8_t *dst = out + out_off;
+    size_t dst_pos = 0, d_pos = 0, e_pos = 0;
+    int64_t old_pos = 0;
+
+    for (uint32_t i = 0; i < ctrl_cnt; i++) {
+        uint32_t add_l  = gape_rd32_le(ctrl + i * 12 + 0);
+        uint32_t ext_l  = gape_rd32_le(ctrl + i * 12 + 4);
+        int32_t  seek_d = (int32_t)gape_rd32_le(ctrl + i * 12 + 8);
+
+        if (add_l > out_len - dst_pos || add_l > diff_len - d_pos) return -1;
+        if (add_l > 0) {
+            if (old_pos >= 0 && (uint64_t)old_pos <= old_len && add_l <= old_len - (size_t)old_pos) {
+                const uint8_t *op = old + (size_t)old_pos;
+                const uint8_t *dp = diff + d_pos;
+                uint8_t *wp = dst + dst_pos;
+                for (uint32_t k = 0; k < add_l; k++) {
+                    wp[k] = (uint8_t)(op[k] + dp[k]);
+                }
+            } else {
+                for (uint32_t k = 0; k < add_l; k++) {
+                    int64_t op = old_pos + (int64_t)k;
+                    uint8_t ob = (op >= 0 && (uint64_t)op < old_len) ? old[(size_t)op] : 0;
+                    dst[dst_pos + k] = (uint8_t)(ob + diff[d_pos + k]);
+                }
+            }
+            dst_pos += add_l;
+            old_pos += (int64_t)add_l;
+            d_pos += add_l;
+        }
+        if (ext_l > out_len - dst_pos || ext_l > ext_len - e_pos) return -1;
+        if (ext_l > 0) {
+            __builtin_memcpy(dst + dst_pos, extra + e_pos, ext_l);
+            dst_pos += ext_l;
+            e_pos += ext_l;
+        }
+        old_pos += (int64_t)seek_d;
+    }
+    if (dst_pos != out_len) return -1;
+    if (bcj_arm64) {
+        gape_bcj_arm64_decode_at(dst, out_len, out_off);
+    }
+    if (out_written) *out_written = out_len;
+    return 0;
+}
+
+static inline int gape_exdiff_apply_stream(
+    uint8_t *out, size_t total_out_len,
+    const uint8_t *old, size_t old_len,
+    const uint8_t *stream, size_t stream_len,
+    int bcj_arm64
+) {
+    size_t pos = 0, total_written = 0;
+    while (pos < stream_len) {
+        if (stream_len - pos < GAPE_GXDF_HDR_SIZE) return -1;
+        uint32_t ctrl_cnt = gape_rd32_le(stream + pos + 12);
+        uint32_t diff_len = gape_rd32_le(stream + pos + 16);
+        uint32_t ext_len  = gape_rd32_le(stream + pos + 20);
+        uint64_t csz = (uint64_t)GAPE_GXDF_HDR_SIZE + (uint64_t)ctrl_cnt * 12ULL + (uint64_t)diff_len + (uint64_t)ext_len;
+        if (csz > stream_len - pos) return -1;
+        size_t w = 0;
+        if (gape_exdiff_apply_chunk(out, total_out_len, old, old_len, stream + pos, (size_t)csz, bcj_arm64, &w) != 0) {
+            return -1;
+        }
+        total_written += w;
+        pos += (size_t)csz;
+    }
+    return (total_written == total_out_len) ? 0 : -1;
 }
 
 #ifdef GAPE_FREESTANDING_MEM

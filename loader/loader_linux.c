@@ -59,6 +59,17 @@
 #define MAP_PRIVATE    0x02
 #define MAP_FIXED      0x10
 #define MAP_ANONYMOUS  0x20
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED   2
+
+#define CLONE_VM             0x00000100
+#define CLONE_FS             0x00000200
+#define CLONE_FILES          0x00000400
+#define CLONE_SIGHAND        0x00000800
+#define CLONE_THREAD         0x00010000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_CHILD_SETTID   0x01000000
+#define FUTEX_WAIT_PRIVATE   128
 
 #define ET_EXEC        2
 #define PT_LOAD        1
@@ -114,9 +125,13 @@ typedef struct {
 #define SYS_mprotect     10
 #define SYS_munmap       11
 #define SYS_pread64      17
+#define SYS_mremap       25
 #define SYS_sendfile     40
+#define SYS_clone        56
 #define SYS_execve       59
+#define SYS_exit         60
 #define SYS_umask        95
+#define SYS_futex        202
 #define SYS_exit_group   231
 #define SYS_openat       257
 #define SYS_unlinkat     263
@@ -175,6 +190,33 @@ static void jump_elf(uint64_t entry, long *new_sp) {
     __builtin_unreachable();
 }
 
+static long spawn_thread(void (*fn)(void *), void *arg, uint8_t *stack_top, int *ctid) {
+    uint64_t *csp = (uint64_t *)((uintptr_t)stack_top & ~(uintptr_t)15);
+    *--csp = (uint64_t)(uintptr_t)fn;
+    *--csp = (uint64_t)(uintptr_t)arg;
+    long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                 CLONE_THREAD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    long r;
+    register long r10 __asm__("r10") = (long)(uintptr_t)ctid;
+    register long r8  __asm__("r8")  = 0;
+    __asm__ volatile(
+        "syscall\n"
+        "test %%rax, %%rax\n"
+        "jnz 1f\n"
+        "pop %%rdi\n"
+        "pop %%rax\n"
+        "call *%%rax\n"
+        "mov $60, %%eax\n"
+        "xor %%edi, %%edi\n"
+        "syscall\n"
+        "1:\n"
+        : "=a"(r)
+        : "a"((long)SYS_clone), "D"(flags), "S"(csp), "d"((long)0), "r"(r10), "r"(r8)
+        : "rcx", "r11", "memory"
+    );
+    return r;
+}
+
 #elif defined(__aarch64__)
 #define TARGET_KEY       "#z:la "
 #define HOST_EM          183
@@ -186,9 +228,13 @@ static void jump_elf(uint64_t entry, long *new_sp) {
 #define SYS_write        64
 #define SYS_pread64      67
 #define SYS_sendfile     71
+#define SYS_exit         93
 #define SYS_exit_group   94
+#define SYS_futex        98
 #define SYS_umask        166
 #define SYS_munmap       215
+#define SYS_mremap       216
+#define SYS_clone        220
 #define SYS_execve       221
 #define SYS_mmap         222
 #define SYS_mprotect     226
@@ -261,6 +307,34 @@ static void jump_elf(uint64_t entry, long *new_sp) {
     );
     __builtin_unreachable();
 }
+
+static long spawn_thread(void (*fn)(void *), void *arg, uint8_t *stack_top, int *ctid) {
+    uint64_t *csp = (uint64_t *)((uintptr_t)stack_top & ~(uintptr_t)15);
+    *--csp = (uint64_t)(uintptr_t)fn;
+    *--csp = (uint64_t)(uintptr_t)arg;
+    long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                 CLONE_THREAD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    register long x8 __asm__("x8") = SYS_clone;
+    register long x0 __asm__("x0") = flags;
+    register long x1 __asm__("x1") = (long)(uintptr_t)csp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = (long)(uintptr_t)ctid;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x0, x1, [sp], #16\n"
+        "blr x1\n"
+        "mov x0, #0\n"
+        "mov x8, #93\n"
+        "svc #0\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+        : "memory"
+    );
+    return x0;
+}
 #else
 #error "unsupported linux architecture"
 #endif
@@ -295,9 +369,13 @@ static int mmap_ok(long r) {
     return (uint64_t)r < (uint64_t)(-4095L);
 }
 
+#define MAX_ZSTD_THREADS 4
+static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
+static uint8_t g_worker_stacks[MAX_ZSTD_THREADS - 1][32768] __attribute__((aligned(16)));
+
 static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t sp) {
     uint64_t pc_lo = (pc > 65536) ? pc - 65536 : 0;
-    uint64_t pc_hi = pc + 524288; /* covers loader code + 256 KiB BSS */
+    uint64_t pc_hi = pc + 2097152; /* covers loader code + ~900 KiB BSS */
     if (!(end <= pc_lo || start >= pc_hi)) return 1;
     uint64_t sp_lo = (sp > 65536) ? sp - 65536 : 0;
     uint64_t sp_hi = sp + 65536;
@@ -305,13 +383,181 @@ static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t s
     return 0;
 }
 
-/*
- * Decompress a Zstd entry (with optional raw or Zstd-compressed base dictionary)
- * into a freshly mmap'd anonymous buffer of size e->raw. Returns NULL on error.
- */
-static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
+struct zstd_frame_job {
+    const uint8_t *src;
+    size_t         src_len;
+    uint8_t       *dst;
+    size_t         dst_len;
+    size_t         dst_off;
+    uint8_t       *final_out;
+    size_t         final_out_len;
+    const uint8_t *dict;
+    size_t         dict_len;
+    int            bcj_arm64;
+    int            exdiff;
+    uint8_t       *dctx_buf;
+    size_t         dctx_buf_sz;
+    size_t         written;
+    int            ok;
+};
 
-static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e) {
+static void zstd_frame_worker(void *arg) {
+    struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(j->dctx_buf, j->dctx_buf_sz);
+    if (!dctx) {
+        j->ok = 0;
+        return;
+    }
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn;
+    if (!j->exdiff && j->dict && j->dict_len > 0) {
+        rn = ZSTD_decompress_usingDict(dctx, j->dst, j->dst_len, j->src, j->src_len, j->dict, j->dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, j->dst, j->dst_len, j->src, j->src_len);
+    }
+    if (ZSTD_isError(rn) || rn != j->dst_len) {
+        j->ok = 0;
+        return;
+    }
+    if (j->exdiff) {
+        size_t w = 0;
+        if (gape_exdiff_apply_chunk(j->final_out, j->final_out_len, j->dict, j->dict_len, j->dst, j->dst_len, j->bcj_arm64, &w) != 0) {
+            j->ok = 0;
+            return;
+        }
+        j->written = w;
+    } else if (j->bcj_arm64) {
+        gape_bcj_arm64_decode_at(j->dst, j->dst_len, j->dst_off);
+    }
+    j->ok = 1;
+}
+
+static int decompress_zstd_buf(
+    uint8_t *out, size_t out_len,
+    const uint8_t *src, size_t src_len,
+    const uint8_t *dict, size_t dict_len,
+    int bcj_arm64, int exdiff
+) {
+    struct zstd_frame_job jobs[MAX_ZSTD_THREADS];
+    int nframes = 0;
+    size_t sp = 0, dp = 0;
+
+    while (sp < src_len && nframes < MAX_ZSTD_THREADS) {
+        size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
+        if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) {
+            nframes = 0;
+            break;
+        }
+        unsigned long long dcs = ZSTD_getFrameContentSize(src + sp, fcs);
+        if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR || (!exdiff && dcs > out_len - dp)) {
+            nframes = 0;
+            break;
+        }
+        jobs[nframes].src = src + sp;
+        jobs[nframes].src_len = fcs;
+        jobs[nframes].dst = 0;
+        jobs[nframes].dst_len = (size_t)dcs;
+        jobs[nframes].dst_off = dp;
+        jobs[nframes].final_out = out;
+        jobs[nframes].final_out_len = out_len;
+        jobs[nframes].dict = dict;
+        jobs[nframes].dict_len = dict_len;
+        jobs[nframes].bcj_arm64 = bcj_arm64;
+        jobs[nframes].exdiff = exdiff;
+        jobs[nframes].dctx_buf = g_dctx_buf[nframes];
+        jobs[nframes].dctx_buf_sz = sizeof(g_dctx_buf[0]);
+        jobs[nframes].written = 0;
+        jobs[nframes].ok = 0;
+        sp += fcs;
+        dp += (size_t)dcs;
+        nframes++;
+    }
+
+    if (exdiff) {
+        if (nframes == 0 || sp != src_len || dp == 0) return -1;
+        long exbuf = sys6(SYS_mmap, 0, (long)dp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!mmap_ok(exbuf)) return -1;
+        for (int i = 0; i < nframes; i++) {
+            jobs[i].dst = (uint8_t *)(uintptr_t)exbuf + jobs[i].dst_off;
+        }
+        int ctids[MAX_ZSTD_THREADS];
+        int spawned[MAX_ZSTD_THREADS];
+        for (int i = 1; i < nframes; i++) {
+            ctids[i] = 1;
+            long tid = spawn_thread(zstd_frame_worker, &jobs[i],
+                                    g_worker_stacks[i - 1] + sizeof(g_worker_stacks[0]), &ctids[i]);
+            if (tid > 0) {
+                spawned[i] = 1;
+            } else {
+                spawned[i] = 0;
+                zstd_frame_worker(&jobs[i]);
+            }
+        }
+        zstd_frame_worker(&jobs[0]);
+        int all_ok = jobs[0].ok;
+        size_t total_written = jobs[0].written;
+        for (int i = 1; i < nframes; i++) {
+            if (spawned[i]) {
+                int v;
+                while ((v = __atomic_load_n(&ctids[i], __ATOMIC_ACQUIRE)) != 0) {
+                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT_PRIVATE, v, 0);
+                }
+            }
+            if (!jobs[i].ok) all_ok = 0;
+            total_written += jobs[i].written;
+        }
+        sys2(SYS_munmap, exbuf, (long)dp);
+        return (all_ok && total_written == out_len) ? 0 : -1;
+    }
+
+    if (nframes >= 2 && sp == src_len && dp == out_len) {
+        for (int i = 0; i < nframes; i++) {
+            jobs[i].dst = out + jobs[i].dst_off;
+        }
+        int ctids[MAX_ZSTD_THREADS];
+        int spawned[MAX_ZSTD_THREADS];
+        for (int i = 1; i < nframes; i++) {
+            ctids[i] = 1;
+            long tid = spawn_thread(zstd_frame_worker, &jobs[i],
+                                    g_worker_stacks[i - 1] + sizeof(g_worker_stacks[0]), &ctids[i]);
+            if (tid > 0) {
+                spawned[i] = 1;
+            } else {
+                spawned[i] = 0;
+                zstd_frame_worker(&jobs[i]);
+            }
+        }
+        zstd_frame_worker(&jobs[0]);
+        int all_ok = jobs[0].ok;
+        for (int i = 1; i < nframes; i++) {
+            if (spawned[i]) {
+                int v;
+                while ((v = __atomic_load_n(&ctids[i], __ATOMIC_ACQUIRE)) != 0) {
+                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT_PRIVATE, v, 0);
+                }
+            }
+            if (!jobs[i].ok) all_ok = 0;
+        }
+        return all_ok ? 0 : -1;
+    }
+
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
+    if (!dctx) return -1;
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn;
+    if (dict && dict_len > 0) {
+        rn = ZSTD_decompress_usingDict(dctx, out, out_len, src, src_len, dict, dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
+    }
+    if (ZSTD_isError(rn) || rn != out_len) return -1;
+    if (bcj_arm64) {
+        gape_bcj_arm64_decode_at(out, out_len, 0);
+    }
+    return 0;
+}
+
+static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return 0;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return 0;
 
@@ -319,30 +565,34 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
     if (!mmap_ok(fmap)) return 0;
     const uint8_t *fbytes = (const uint8_t *)(uintptr_t)fmap;
 
-    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
-    if (!dctx) {
-        sys2(SYS_munmap, fmap, (long)file_size);
-        return 0;
-    }
-    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
-
     const uint8_t *dict_ptr = 0;
     size_t dict_len = 0;
     long dict_map = 0;
     size_t dict_map_len = 0;
+    int dict_mode = e->dflags & GAPE_DICT_ZSTD;
+    int bcj_arm64 = (e->dflags & GAPE_FILTER_BCJ_ARM64) != 0;
+    int exdiff = (e->dflags & GAPE_FILTER_EXDIFF) != 0;
 
     if (e->dlen > 0) {
-        if (e->dflags == GAPE_DICT_RAW) {
+        if (dict_mode == GAPE_DICT_RAW) {
             dict_ptr = fbytes + e->doff;
             dict_len = (size_t)e->dlen;
-        } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
+        } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
+            const uint8_t *sub_dict = 0;
+            size_t sub_dict_len = 0;
+            uint64_t sub_doff = 0, sub_dlen = 0;
+            int sub_exdiff = 0;
+            if (hdr && gape_find_raw_dict_for_off(hdr, hdr_len, e->doff, &sub_doff, &sub_dlen, &sub_exdiff) &&
+                sub_doff <= file_size && sub_dlen <= file_size - sub_doff) {
+                sub_dict = fbytes + sub_doff;
+                sub_dict_len = (size_t)sub_dlen;
+            }
             dict_map = sys6(SYS_mmap, 0, (long)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (!mmap_ok(dict_map)) {
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
             }
-            size_t dn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)dict_map, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
-            if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
+            if (decompress_zstd_buf((uint8_t *)(uintptr_t)dict_map, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, sub_dict, sub_dict_len, 0, sub_exdiff) != 0) {
                 sys2(SYS_munmap, dict_map, (long)e->draw);
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
@@ -363,18 +613,12 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
         return 0;
     }
 
-    size_t rn;
-    if (dict_ptr && dict_len > 0) {
-        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
-        rn = ZSTD_decompress_usingDict(dctx, (void *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len);
-    } else {
-        rn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len);
-    }
+    int rc = decompress_zstd_buf((uint8_t *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len, bcj_arm64, exdiff);
 
     if (dict_map_len) sys2(SYS_munmap, dict_map, (long)dict_map_len);
     sys2(SYS_munmap, fmap, (long)file_size);
 
-    if (ZSTD_isError(rn) || rn != (size_t)e->raw) {
+    if (rc != 0) {
         sys2(SYS_munmap, out, (long)e->raw);
         return 0;
     }
@@ -473,14 +717,55 @@ static void try_exec_elf_in_memory(
         uint64_t mem_map_end = (mem_end + pmask) & ~pmask;
 
         if (mem_buf) {
-            long r = sys6(SYS_mmap, (long)map_start, (long)(mem_map_end - map_start),
-                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
-            if ((uint64_t)r != map_start) sys1(SYS_exit_group, 126);
-            if (ph->p_filesz > 0) {
-                memcpy((void *)(uintptr_t)ph->p_vaddr, mem_buf + ph->p_offset, (size_t)ph->p_filesz);
+            int remapped = 0;
+            if (ph->p_filesz > 0 && ((ph->p_offset & pmask) == (ph->p_vaddr & pmask))) {
+                uint64_t src_lo = ph->p_offset & ~pmask;
+                uint64_t src_hi = (ph->p_offset + ph->p_filesz + pmask) & ~pmask;
+                uint64_t buf_hi = (len + pmask) & ~pmask;
+                uint64_t remap_len = src_hi - src_lo;
+                if (src_hi <= buf_hi && remap_len == (file_map_end - map_start)) {
+                    int overlap = 0;
+                    for (uint16_t j = 0; j < eh.e_phnum; j++) {
+                        if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_filesz == 0) continue;
+                        uint64_t o_lo = phdrs[j].p_offset & ~pmask;
+                        uint64_t o_hi = (phdrs[j].p_offset + phdrs[j].p_filesz + pmask) & ~pmask;
+                        if (!(src_hi <= o_lo || src_lo >= o_hi)) {
+                            overlap = 1;
+                            break;
+                        }
+                    }
+                    if (!overlap) {
+                        long r = sys5(SYS_mremap, (long)((uintptr_t)mem_buf + src_lo),
+                                      (long)remap_len, (long)remap_len,
+                                      MREMAP_MAYMOVE | MREMAP_FIXED, (long)map_start);
+                        if ((uint64_t)r == map_start) {
+                            if (ph->p_memsz > ph->p_filesz && file_end < file_map_end) {
+                                uint64_t zend = mem_end < file_map_end ? mem_end : file_map_end;
+                                memset((void *)(uintptr_t)file_end, 0, (size_t)(zend - file_end));
+                            }
+                            if (prot != (PROT_READ | PROT_WRITE)) {
+                                sys3(SYS_mprotect, (long)map_start, (long)remap_len, prot);
+                            }
+                            if (mem_map_end > file_map_end) {
+                                long bm = sys6(SYS_mmap, (long)file_map_end, (long)(mem_map_end - file_map_end),
+                                               prot, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+                                if ((uint64_t)bm != file_map_end) sys1(SYS_exit_group, 126);
+                            }
+                            remapped = 1;
+                        }
+                    }
+                }
             }
-            if (prot != (PROT_READ | PROT_WRITE)) {
-                sys3(SYS_mprotect, (long)map_start, (long)(mem_map_end - map_start), prot);
+            if (!remapped) {
+                long r = sys6(SYS_mmap, (long)map_start, (long)(mem_map_end - map_start),
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+                if ((uint64_t)r != map_start) sys1(SYS_exit_group, 126);
+                if (ph->p_filesz > 0) {
+                    memcpy((void *)(uintptr_t)ph->p_vaddr, mem_buf + ph->p_offset, (size_t)ph->p_filesz);
+                }
+                if (prot != (PROT_READ | PROT_WRITE)) {
+                    sys3(SYS_mprotect, (long)map_start, (long)(mem_map_end - map_start), prot);
+                }
             }
         } else {
             if (ph->p_filesz > 0) {
@@ -582,7 +867,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
 
         uint8_t *decomp = 0;
         if (e.comp == GAPE_COMP_ZSTD) {
-            decomp = decompress_zstd(sfd, (uint64_t)fsz, &e);
+            decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
             if (!decomp) sys1(SYS_exit_group, 125);
         } else if (e.comp != GAPE_COMP_NONE) {
             sys1(SYS_exit_group, 125);
@@ -672,7 +957,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
     if (e.comp == GAPE_COMP_ZSTD) {
         long fsz = sys3(SYS_lseek, sfd, 0, SEEK_END);
         if (fsz <= 0) sys1(SYS_exit_group, 125);
-        decomp = decompress_zstd(sfd, (uint64_t)fsz, &e);
+        decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
         if (!decomp) sys1(SYS_exit_group, 125);
         try_exec_elf_in_memory(sfd, 0, decomp, e.raw, sp, arg_shift, self_path, orig_argv0);
     }

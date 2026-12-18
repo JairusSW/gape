@@ -260,7 +260,46 @@ static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t s
 
 static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
 
-static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e) {
+static int decompress_zstd_buf_fb(
+    ZSTD_DCtx *dctx, uint8_t *out, size_t out_len,
+    const uint8_t *src, size_t src_len,
+    const uint8_t *dict, size_t dict_len,
+    int bcj_arm64, int exdiff
+) {
+    if (exdiff) {
+        size_t total_dcs = 0, sp = 0;
+        while (sp < src_len) {
+            size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
+            if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) return -1;
+            unsigned long long dcs = ZSTD_getFrameContentSize(src + sp, fcs);
+            if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR) return -1;
+            total_dcs += (size_t)dcs;
+            sp += fcs;
+        }
+        if (total_dcs == 0) return -1;
+        long exbuf = sys6(SYS_mmap, 0, (long)total_dcs, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (!mmap_ok(exbuf)) return -1;
+        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+        size_t rn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)exbuf, total_dcs, src, src_len);
+        int rc = (!ZSTD_isError(rn) && rn == total_dcs)
+            ? gape_exdiff_apply_stream(out, out_len, dict, dict_len, (const uint8_t *)(uintptr_t)exbuf, total_dcs, bcj_arm64)
+            : -1;
+        sys2(SYS_munmap, exbuf, (long)total_dcs);
+        return rc;
+    }
+    ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+    size_t rn;
+    if (dict && dict_len > 0) {
+        rn = ZSTD_decompress_usingDict(dctx, out, out_len, src, src_len, dict, dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
+    }
+    if (ZSTD_isError(rn) || rn != out_len) return -1;
+    if (bcj_arm64) gape_bcj_arm64_decode_at(out, out_len, 0);
+    return 0;
+}
+
+static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return 0;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return 0;
 
@@ -280,18 +319,30 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
     long dict_map = 0;
     size_t dict_map_len = 0;
 
+    int dict_mode = e->dflags & GAPE_DICT_ZSTD;
+    int bcj_arm64 = (e->dflags & GAPE_FILTER_BCJ_ARM64) != 0;
+    int exdiff = (e->dflags & GAPE_FILTER_EXDIFF) != 0;
+
     if (e->dlen > 0) {
-        if (e->dflags == GAPE_DICT_RAW) {
+        if (dict_mode == GAPE_DICT_RAW) {
             dict_ptr = fbytes + e->doff;
             dict_len = (size_t)e->dlen;
-        } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
+        } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
+            const uint8_t *sub_dict = 0;
+            size_t sub_dict_len = 0;
+            uint64_t sub_doff = 0, sub_dlen = 0;
+            int sub_exdiff = 0;
+            if (hdr && gape_find_raw_dict_for_off(hdr, hdr_len, e->doff, &sub_doff, &sub_dlen, &sub_exdiff) &&
+                sub_doff <= file_size && sub_dlen <= file_size - sub_doff) {
+                sub_dict = fbytes + sub_doff;
+                sub_dict_len = (size_t)sub_dlen;
+            }
             dict_map = sys6(SYS_mmap, 0, (long)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (!mmap_ok(dict_map)) {
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
             }
-            size_t dn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)dict_map, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
-            if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
+            if (decompress_zstd_buf_fb(dctx, (uint8_t *)(uintptr_t)dict_map, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, sub_dict, sub_dict_len, 0, sub_exdiff) != 0) {
                 sys2(SYS_munmap, dict_map, (long)e->draw);
                 sys2(SYS_munmap, fmap, (long)file_size);
                 return 0;
@@ -312,18 +363,12 @@ static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_
         return 0;
     }
 
-    size_t rn;
-    if (dict_ptr && dict_len > 0) {
-        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
-        rn = ZSTD_decompress_usingDict(dctx, (void *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len);
-    } else {
-        rn = ZSTD_decompressDCtx(dctx, (void *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len);
-    }
+    int rc = decompress_zstd_buf_fb(dctx, (uint8_t *)(uintptr_t)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len, bcj_arm64, exdiff);
 
     if (dict_map_len) sys2(SYS_munmap, dict_map, (long)dict_map_len);
     sys2(SYS_munmap, fmap, (long)file_size);
 
-    if (ZSTD_isError(rn) || rn != (size_t)e->raw) {
+    if (rc != 0) {
         sys2(SYS_munmap, out, (long)e->raw);
         return 0;
     }
@@ -500,7 +545,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
 
         uint8_t *decomp = 0;
         if (e.comp == GAPE_COMP_ZSTD) {
-            decomp = decompress_zstd(sfd, (uint64_t)fsz, &e);
+            decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
             if (!decomp) sys1(SYS_exit, 125);
         } else if (e.comp != GAPE_COMP_NONE) {
             sys1(SYS_exit, 125);
@@ -569,7 +614,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
     } else if (e.comp == GAPE_COMP_ZSTD) {
         long fsz = sys3(SYS_lseek, sfd, 0, SEEK_END);
         if (fsz <= 0) sys1(SYS_exit, 125);
-        uint8_t *decomp = decompress_zstd(sfd, (uint64_t)fsz, &e);
+        uint8_t *decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
         if (!decomp) sys1(SYS_exit, 125);
         try_exec_elf_in_memory(sfd, 0, decomp, e.raw, sp, arg_shift, self_path, orig_argv0);
         sys2(SYS_munmap, (long)(uintptr_t)decomp, (long)e.raw);

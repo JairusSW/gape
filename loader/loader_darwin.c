@@ -36,6 +36,8 @@
 #include <libkern/OSCacheControl.h>
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -687,13 +689,170 @@ static void jump_unixthread_x86_64(uintptr_t entry, int argc, char **vec, size_t
 #endif
 
 /*
- * Decompress a Zstd payload (with optional raw or Zstd-compressed base dictionary)
+ * Decompress a Zstd payload (single-frame or multi-frame parallel, with optional
+ * raw or Zstd-compressed base dictionary and optional ARM64 BCJ post-filter)
  * directly into an anonymous mmap buffer of size e->raw.
  * Returns MAP_FAILED on error.
  */
-static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
+#define MAX_ZSTD_THREADS 4
+static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
 
-static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e) {
+struct zstd_frame_job {
+    const uint8_t *src;
+    size_t         src_len;
+    uint8_t       *dst;
+    size_t         dst_len;
+    size_t         dst_off;
+    uint8_t       *final_out;
+    size_t         final_out_len;
+    const uint8_t *dict;
+    size_t         dict_len;
+    int            bcj_arm64;
+    int            exdiff;
+    uint8_t       *dctx_buf;
+    size_t         dctx_buf_sz;
+    size_t         written;
+    int            ok;
+};
+
+static void *zstd_frame_worker(void *arg) {
+    struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(j->dctx_buf, j->dctx_buf_sz);
+    if (!dctx) {
+        j->ok = 0;
+        return NULL;
+    }
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn;
+    if (!j->exdiff && j->dict && j->dict_len > 0) {
+        rn = ZSTD_decompress_usingDict(dctx, j->dst, j->dst_len, j->src, j->src_len, j->dict, j->dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, j->dst, j->dst_len, j->src, j->src_len);
+    }
+    if (ZSTD_isError(rn) || rn != j->dst_len) {
+        j->ok = 0;
+        return NULL;
+    }
+    if (j->exdiff) {
+        size_t w = 0;
+        if (gape_exdiff_apply_chunk(j->final_out, j->final_out_len, j->dict, j->dict_len, j->dst, j->dst_len, j->bcj_arm64, &w) != 0) {
+            j->ok = 0;
+            return NULL;
+        }
+        j->written = w;
+    } else if (j->bcj_arm64) {
+        gape_bcj_arm64_decode_at(j->dst, j->dst_len, j->dst_off);
+    }
+    j->ok = 1;
+    return NULL;
+}
+
+static int decompress_zstd_buf(
+    uint8_t *out, size_t out_len,
+    const uint8_t *src, size_t src_len,
+    const uint8_t *dict, size_t dict_len,
+    int bcj_arm64, int exdiff
+) {
+    struct zstd_frame_job jobs[MAX_ZSTD_THREADS];
+    int nframes = 0;
+    size_t sp = 0, dp = 0;
+
+    while (sp < src_len && nframes < MAX_ZSTD_THREADS) {
+        size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
+        if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) {
+            nframes = 0;
+            break;
+        }
+        unsigned long long dcs = ZSTD_getFrameContentSize(src + sp, fcs);
+        if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR || (!exdiff && dcs > out_len - dp)) {
+            nframes = 0;
+            break;
+        }
+        jobs[nframes].src = src + sp;
+        jobs[nframes].src_len = fcs;
+        jobs[nframes].dst = NULL;
+        jobs[nframes].dst_len = (size_t)dcs;
+        jobs[nframes].dst_off = dp;
+        jobs[nframes].final_out = out;
+        jobs[nframes].final_out_len = out_len;
+        jobs[nframes].dict = dict;
+        jobs[nframes].dict_len = dict_len;
+        jobs[nframes].bcj_arm64 = bcj_arm64;
+        jobs[nframes].exdiff = exdiff;
+        jobs[nframes].dctx_buf = g_dctx_buf[nframes];
+        jobs[nframes].dctx_buf_sz = sizeof(g_dctx_buf[0]);
+        jobs[nframes].written = 0;
+        jobs[nframes].ok = 0;
+        sp += fcs;
+        dp += (size_t)dcs;
+        nframes++;
+    }
+
+    if (exdiff) {
+        if (nframes == 0 || sp != src_len || dp == 0) return -1;
+        void *exbuf = mmap(NULL, dp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (exbuf == MAP_FAILED) return -1;
+        for (int i = 0; i < nframes; i++) {
+            jobs[i].dst = (uint8_t *)exbuf + jobs[i].dst_off;
+        }
+        pthread_t threads[MAX_ZSTD_THREADS];
+        int spawned[MAX_ZSTD_THREADS];
+        for (int i = 1; i < nframes; i++) {
+            spawned[i] = (pthread_create(&threads[i], NULL, zstd_frame_worker, &jobs[i]) == 0);
+            if (!spawned[i]) {
+                zstd_frame_worker(&jobs[i]);
+            }
+        }
+        zstd_frame_worker(&jobs[0]);
+        int all_ok = jobs[0].ok;
+        size_t total_written = jobs[0].written;
+        for (int i = 1; i < nframes; i++) {
+            if (spawned[i]) pthread_join(threads[i], NULL);
+            if (!jobs[i].ok) all_ok = 0;
+            total_written += jobs[i].written;
+        }
+        munmap(exbuf, dp);
+        return (all_ok && total_written == out_len) ? 0 : -1;
+    }
+
+    if (nframes >= 2 && sp == src_len && dp == out_len) {
+        for (int i = 0; i < nframes; i++) {
+            jobs[i].dst = out + jobs[i].dst_off;
+        }
+        pthread_t threads[MAX_ZSTD_THREADS];
+        int spawned[MAX_ZSTD_THREADS];
+        for (int i = 1; i < nframes; i++) {
+            spawned[i] = (pthread_create(&threads[i], NULL, zstd_frame_worker, &jobs[i]) == 0);
+            if (!spawned[i]) {
+                zstd_frame_worker(&jobs[i]);
+            }
+        }
+        zstd_frame_worker(&jobs[0]);
+        int all_ok = jobs[0].ok;
+        for (int i = 1; i < nframes; i++) {
+            if (spawned[i]) pthread_join(threads[i], NULL);
+            if (!jobs[i].ok) all_ok = 0;
+        }
+        return all_ok ? 0 : -1;
+    }
+
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
+    if (!dctx) return -1;
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn;
+    if (dict && dict_len > 0) {
+        rn = ZSTD_decompress_usingDict(dctx, out, out_len, src, src_len, dict, dict_len);
+    } else {
+        rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
+    }
+    if (ZSTD_isError(rn) || rn != out_len) return -1;
+    if (bcj_arm64) {
+        gape_bcj_arm64_decode_at(out, out_len, 0);
+    }
+    return 0;
+}
+
+static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return MAP_FAILED;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return MAP_FAILED;
 
@@ -701,30 +860,34 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
     if (file_map == MAP_FAILED) return MAP_FAILED;
     const uint8_t *fbytes = (const uint8_t *)file_map;
 
-    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
-    if (!dctx) {
-        munmap(file_map, (size_t)file_size);
-        return MAP_FAILED;
-    }
-    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
-
     const uint8_t *dict_ptr = NULL;
     size_t dict_len = 0;
     uint8_t *dict_alloc = NULL;
     size_t dict_alloc_len = 0;
+    int dict_mode = e->dflags & GAPE_DICT_ZSTD;
+    int bcj_arm64 = (e->dflags & GAPE_FILTER_BCJ_ARM64) != 0;
+    int exdiff = (e->dflags & GAPE_FILTER_EXDIFF) != 0;
 
     if (e->dlen > 0) {
-        if (e->dflags == GAPE_DICT_RAW) {
+        if (dict_mode == GAPE_DICT_RAW) {
             dict_ptr = fbytes + e->doff;
             dict_len = (size_t)e->dlen;
-        } else if (e->dflags == GAPE_DICT_ZSTD && e->draw > 0) {
+        } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
+            const uint8_t *sub_dict = NULL;
+            size_t sub_dict_len = 0;
+            uint64_t sub_doff = 0, sub_dlen = 0;
+            int sub_exdiff = 0;
+            if (hdr && gape_find_raw_dict_for_off(hdr, hdr_len, e->doff, &sub_doff, &sub_dlen, &sub_exdiff) &&
+                sub_doff <= file_size && sub_dlen <= file_size - sub_doff) {
+                sub_dict = fbytes + sub_doff;
+                sub_dict_len = (size_t)sub_dlen;
+            }
             void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (dm == MAP_FAILED) {
                 munmap(file_map, (size_t)file_size);
                 return MAP_FAILED;
             }
-            size_t dn = ZSTD_decompressDCtx(dctx, dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen);
-            if (ZSTD_isError(dn) || dn != (size_t)e->draw) {
+            if (decompress_zstd_buf((uint8_t *)dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, sub_dict, sub_dict_len, 0, sub_exdiff) != 0) {
                 munmap(dm, (size_t)e->draw);
                 munmap(file_map, (size_t)file_size);
                 return MAP_FAILED;
@@ -746,18 +909,12 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
         return MAP_FAILED;
     }
 
-    size_t rn;
-    if (dict_ptr && dict_len > 0) {
-        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
-        rn = ZSTD_decompress_usingDict(dctx, out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len);
-    } else {
-        rn = ZSTD_decompressDCtx(dctx, out, (size_t)e->raw, fbytes + e->off, (size_t)e->len);
-    }
+    int rc = decompress_zstd_buf((uint8_t *)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len, bcj_arm64, exdiff);
 
     if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
     munmap(file_map, (size_t)file_size);
 
-    if (ZSTD_isError(rn) || rn != (size_t)e->raw) {
+    if (rc != 0) {
         munmap(out, (size_t)e->raw);
         return MAP_FAILED;
     }
@@ -975,6 +1132,7 @@ static int exec_macho_in_memory(
     uintptr_t base_addr = (uintptr_t)base;
     int64_t slide = (int64_t)(base_addr - min_vm);
 
+    size_t src_aligned_len = src->mem ? align_up(src->len, pagesz) : 0;
     for (int i = 0; i < nsegs; i++) {
         if (segs[i].is_pagezero || segs[i].vmsize == 0) continue;
         uintptr_t seg_addr = base_addr + (uintptr_t)(segs[i].vmaddr - min_vm);
@@ -982,15 +1140,60 @@ static int exec_macho_in_memory(
         if ((seg_addr & (pagesz - 1)) != 0 || seg_addr + map_sz > base_addr + span) {
             goto fail_unmap;
         }
-        void *m = mmap((void *)seg_addr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) goto fail_unmap;
-        segs[i].mapped_addr = seg_addr;
-        segs[i].mapped_size = map_sz;
-        if (segs[i].filesize > 0) {
-            if (src_read(src, (void *)seg_addr, (size_t)segs[i].filesize, segs[i].fileoff) != 0) {
-                goto fail_unmap;
+
+        int remapped = 0;
+        if (src->mem && segs[i].filesize > 0 &&
+            (segs[i].fileoff & (pagesz - 1)) == 0 &&
+            segs[i].fileoff <= src->len &&
+            segs[i].filesize <= src->len - segs[i].fileoff) {
+            size_t file_pages = align_up(segs[i].filesize, pagesz);
+            if (file_pages <= map_sz && segs[i].fileoff + file_pages <= src_aligned_len) {
+                /* Check whether any other segment overlaps these file pages. */
+                int shared = 0;
+                uint64_t a_lo = segs[i].fileoff, a_hi = a_lo + file_pages;
+                for (int j = 0; j < nsegs; j++) {
+                    if (j == i || segs[j].is_pagezero || segs[j].filesize == 0) continue;
+                    uint64_t b_lo = segs[j].fileoff & ~(uint64_t)(pagesz - 1);
+                    uint64_t b_hi = align_up(segs[j].fileoff + segs[j].filesize, pagesz);
+                    if (!(a_hi <= b_lo || a_lo >= b_hi)) {
+                        shared = 1;
+                        break;
+                    }
+                }
+                mach_vm_address_t target = (mach_vm_address_t)seg_addr;
+                vm_prot_t cur_prot = 0, max_prot = 0;
+                kern_return_t kr = mach_vm_remap(
+                    mach_task_self(), &target, (mach_vm_size_t)file_pages, 0,
+                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                    mach_task_self(), (mach_vm_address_t)((uintptr_t)src->mem + segs[i].fileoff),
+                    shared ? TRUE : FALSE, &cur_prot, &max_prot, VM_INHERIT_DEFAULT
+                );
+                int need_exec = (segs[i].initprot & VM_PROT_EXECUTE) != 0;
+                if (kr == KERN_SUCCESS && (!need_exec || (max_prot & VM_PROT_EXECUTE))) {
+                    if (segs[i].filesize < file_pages) {
+                        memset((void *)(seg_addr + (size_t)segs[i].filesize), 0, file_pages - (size_t)segs[i].filesize);
+                    }
+                    if (map_sz > file_pages) {
+                        void *bm = mmap((void *)(seg_addr + file_pages), map_sz - file_pages,
+                                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+                        if (bm == MAP_FAILED) goto fail_unmap;
+                    }
+                    remapped = 1;
+                }
             }
         }
+
+        if (!remapped) {
+            void *m = mmap((void *)seg_addr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) goto fail_unmap;
+            if (segs[i].filesize > 0) {
+                if (src_read(src, (void *)seg_addr, (size_t)segs[i].filesize, segs[i].fileoff) != 0) {
+                    goto fail_unmap;
+                }
+            }
+        }
+        segs[i].mapped_addr = seg_addr;
+        segs[i].mapped_size = map_sz;
     }
 
     void *handles[MAX_DYLIBS];
@@ -1180,7 +1383,7 @@ int main(int argc, char **argv) {
         }
         uint8_t *decomp = NULL;
         if (e.comp == GAPE_COMP_ZSTD) {
-            decomp = decompress_zstd_entry(sfd, (uint64_t)st.st_size, &e);
+            decomp = decompress_zstd_entry(sfd, (uint64_t)st.st_size, &e, hdr, (size_t)n);
             if (decomp == MAP_FAILED) {
                 close(sfd);
                 return 125;
@@ -1261,7 +1464,7 @@ int main(int argc, char **argv) {
         struct payload_src src = { sfd, e.off, NULL, e.len };
         exec_macho_in_memory(&src, sfd, NULL, 0, self_path, child_argc, child_argv);
     } else if (e.comp == GAPE_COMP_ZSTD && has_stat) {
-        decomp = decompress_zstd_entry(sfd, file_size, &e);
+        decomp = decompress_zstd_entry(sfd, file_size, &e, hdr, (size_t)n);
         if (decomp != MAP_FAILED) {
             struct payload_src src = { -1, 0, decomp, e.raw };
             exec_macho_in_memory(&src, sfd, decomp, (size_t)e.raw, self_path, child_argc, child_argv);

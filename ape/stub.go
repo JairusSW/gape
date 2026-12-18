@@ -25,6 +25,7 @@ type stubEntry struct {
 	length         int64
 	rawLength      int64
 	compression    Compression
+	filter         string
 	hash16         string
 	hasLoader      bool
 	loaderOffset   int64
@@ -64,6 +65,7 @@ func makeStubEntries(prepared []preparedUnixPayload) []stubEntry {
 			length:         int64(len(p.storedData)),
 			rawLength:      p.uncompressedSize,
 			compression:    p.compression,
+			filter:         p.filter,
 			hash16:         h,
 			hasLoader:      p.hasLoader,
 			loaderOffset:   p.loaderOffset,
@@ -262,7 +264,13 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 		df := 0
 		if e.dictCompressed {
-			df = 1
+			df |= 1
+		}
+		if e.filter == FilterBCJARM64 || e.filter == FilterEXDiffBCJARM64 {
+			df |= 2
+		}
+		if e.filter == FilterEXDiff || e.filter == FilterEXDiffBCJARM64 {
+			df |= 4
 		}
 		fmt.Fprintf(&b, "#z:%s %08x%08x%08x%d%08x%08x%08x%d%s\n",
 			code, e.offset, e.length, e.rawLength, compCode(e.compression),
