@@ -28,21 +28,9 @@ func zstdParallelChunkSize(n int) int {
 	return ((n+parallelFrames-1)/parallelFrames + 4095) &^ 4095
 }
 
-// parallelChunkSize returns the chunk stride for a given compression algorithm.
-// LZMA uses adaptive frame counts (1 frame < 2 MiB, 2 frames < 4 MiB, 4 frames >= 4 MiB)
-// so smaller binaries keep full cross-section LZMA dictionary sharing (~20 KiB smaller),
-// while larger binaries still decode in parallel across 2–4 CPU cores.
-func parallelChunkSize(n int, comp Compression) int {
-	if comp == CompressionLZMA {
-		switch {
-		case n < (2 << 20):
-			return n
-		case n < (4 << 20):
-			return ((n+1)/2 + 4095) &^ 4095
-		default:
-			return ((n+3)/4 + 4095) &^ 4095
-		}
-	}
+// parallelChunkSize returns the 4 KiB-aligned chunk stride for 4-frame parallel
+// Zstd and LZMA decompression across 4 CPU cores (>= 512 KiB).
+func parallelChunkSize(n int, _ Compression) int {
 	return zstdParallelChunkSize(n)
 }
 

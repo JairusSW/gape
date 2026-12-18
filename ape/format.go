@@ -530,15 +530,14 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Pick primary base target per arch, same-OS amd64 sibling (so e.g. darwin/arm64
-	// can EXDiff against darwin/amd64 for shared Darwin OS + Mach-O metadata!),
-	// Unix amd64 base (linux/amd64), and cross-arch root (windows/amd64).
-	// Edges strictly follow amd64(windows -> linux -> darwin -> freebsd) -> arm64(darwin -> linux -> freebsd),
-	// guaranteeing acyclicity for every target subset.
+	// Pick one primary base target per arch (max dependency depth = 1!) so:
+	// - windows/amd64 is depth 0 (decodes ONLY itself)
+	// - darwin/arm64 is depth 0 (decodes ONLY itself — zero cross-ISA chain!)
+	// - linux/amd64 and darwin/amd64 diff directly against windows/amd64 (depth 1)
+	// - linux/arm64 diffs directly against darwin/arm64 (depth 1)
+	// This avoids multi-hop sequential decompression chains at startup while preserving
+	// full same-arch cross-OS EXDiff deduplication.
 	archBaseIdx := map[string]int{}
-	osAmd64Idx := map[string]int{}
-	unixAmd64BaseIdx := -1
-	rootBaseIdx := -1
 	for i := range prepared {
 		if !isNativeComp(prepared[i].compression) {
 			continue
@@ -547,17 +546,6 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		cur, exists := archBaseIdx[arch]
 		if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
 			archBaseIdx[arch] = i
-		}
-		if arch == "amd64" {
-			osAmd64Idx[prepared[i].os] = i
-			if prepared[i].os != "windows" {
-				if unixAmd64BaseIdx < 0 || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[unixAmd64BaseIdx].os) {
-					unixAmd64BaseIdx = i
-				}
-			}
-		}
-		if rootBaseIdx < 0 || (prepared[i].os == "windows" && prepared[i].arch == "amd64") {
-			rootBaseIdx = i
 		}
 	}
 
@@ -586,8 +574,7 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Precompute suffix arrays in parallel for any base dictionary referenced by >= 1 target.
-	// This enables suffix-array aligned executable delta compression (EXDiff) across OSes.
+	// Precompute suffix arrays in parallel for each per-arch base dictionary.
 	var peSuffixIdx *suffixIndex
 	archSuffixIdx := make(map[int]*suffixIndex)
 	needPEIdx := false
@@ -596,29 +583,12 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		if !isNativeComp(prepared[i].compression) {
 			continue
 		}
-		if len(peDict) > 0 {
+		if len(peDict) > 0 && prepared[i].arch == winArch {
 			needPEIdx = true
 		}
 		if bi, ok := archBaseIdx[prepared[i].arch]; ok && bi != i {
 			if len(transformed[bi]) > 0 && len(transformed[bi]) <= maxZstdDictBytes {
 				needArchIdx[bi] = true
-			}
-		}
-		if prepared[i].arch == "amd64" && unixAmd64BaseIdx >= 0 && unixAmd64BaseIdx != i && prepared[i].os != "windows" {
-			if len(transformed[unixAmd64BaseIdx]) > 0 && len(transformed[unixAmd64BaseIdx]) <= maxZstdDictBytes {
-				needArchIdx[unixAmd64BaseIdx] = true
-			}
-		}
-		if prepared[i].arch != "amd64" && archBaseIdx[prepared[i].arch] == i {
-			if osi, ok := osAmd64Idx[prepared[i].os]; ok && osi != i {
-				if len(transformed[osi]) > 0 && len(transformed[osi]) <= maxZstdDictBytes {
-					needArchIdx[osi] = true
-				}
-			}
-			if len(peDict) == 0 && rootBaseIdx >= 0 && rootBaseIdx != i {
-				if len(transformed[rootBaseIdx]) > 0 && len(transformed[rootBaseIdx]) <= maxZstdDictBytes {
-					needArchIdx[rootBaseIdx] = true
-				}
 			}
 		}
 	}
@@ -711,21 +681,11 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 						cands = append(cands, dictCand{dict: rawBase, sidx: archSuffixIdx[bi], baseIdx: bi})
 					}
 				}
-				if p.arch == "amd64" && p.os != "windows" && unixAmd64BaseIdx >= 0 && unixAmd64BaseIdx != idx {
-					addCand(unixAmd64BaseIdx)
-				}
 				if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
 					addCand(bi)
 				}
-				if p.arch != "amd64" && len(cands) == 0 {
-					if osi, ok := osAmd64Idx[p.os]; ok && osi != idx {
-						addCand(osi)
-					}
-				}
-				if len(peDict) > 0 && (p.arch == winArch || len(cands) == 0) {
+				if len(peDict) > 0 && p.arch == winArch {
 					cands = append(cands, dictCand{dict: peDict, sidx: peSuffixIdx, baseIdx: dictBaseWindowsPE})
-				} else if len(peDict) == 0 && p.arch != "amd64" && archBaseIdx[p.arch] == idx && rootBaseIdx >= 0 && rootBaseIdx != idx {
-					addCand(rootBaseIdx)
 				}
 
 				best := plain
@@ -841,19 +801,6 @@ func baseOSPriority(osName string) int {
 	case "darwin":
 		return 0
 	case "linux":
-		return 1
-	case "freebsd":
-		return 2
-	default:
-		return 3
-	}
-}
-
-func unixAmd64Priority(osName string) int {
-	switch osName {
-	case "linux":
-		return 0
-	case "darwin":
 		return 1
 	case "freebsd":
 		return 2

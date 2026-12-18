@@ -82,12 +82,12 @@ lzma: ../ape/loaders/darwin_universal_lzma.bin.gz \
       ../ape/loaders/freebsd_arm64_lzma.bin.gz \
       ../ape/loaders/windows_amd64_lzma.bin.gz
 
-LZMA_FREESTANDING_CFLAGS = -Oz -ffreestanding -nostdlib -static \
+LZMA_FREESTANDING_CFLAGS = -O2 -ffreestanding -nostdlib -static \
 	-fno-stack-protector -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=4096,--image-base=0x70000000
 
-LZMA_DARWIN_CFLAGS = -Oz -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
+LZMA_DARWIN_CFLAGS = -O2 -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-stack-protector -fomit-frame-pointer \
 	-Wall -Wextra -Wl,-dead_strip,-S,-x
 
@@ -129,7 +129,7 @@ LZMA_DARWIN_CFLAGS = -Oz -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
 
 ../ape/loaders/windows_amd64_lzma.bin.gz: loader_windows.c gape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=x86_64-pc-windows-msvc -Oz -DGAPE_USE_LZMA -ffreestanding -fno-stack-protector \
+	clang --target=x86_64-pc-windows-msvc -O2 -DGAPE_USE_LZMA -ffreestanding -fno-stack-protector \
 		-mno-stack-arg-probe -Ifreestanding_inc -Wall -Wextra \
 		-c -o ../ape/loaders/.windows_amd64_lzma.obj loader_windows.c
 	lld-link /entry:gape_win_entry /subsystem:console /nodefaultlib \

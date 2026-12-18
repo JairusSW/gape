@@ -45,62 +45,48 @@ struct gape_lzma_state {
     uint16_t lit_probs[768 << LZMA_MAX_LCLP];
 };
 
-struct gape_lzma_rc {
-    const uint8_t *cur;
-    const uint8_t *end;
-    uint32_t       range;
-    uint32_t       code;
-};
+#define LZMA_NORM() do { \
+    if (range < LZMA_TOP_VALUE) { \
+        range <<= 8; \
+        code = (code << 8) | (cur < end ? *cur++ : 0u); \
+    } \
+} while (0)
 
-static __attribute__((noinline)) uint32_t gape_lzma_bit(struct gape_lzma_rc *rc, uint16_t *p) {
-    uint32_t ttt = *p;
-    uint32_t bound = (rc->range >> 11) * ttt;
-    uint32_t bit;
-    if (rc->code < bound) {
-        rc->range = bound;
-        *p = (uint16_t)(ttt + ((2048u - ttt) >> 5));
-        bit = 0;
-    } else {
-        rc->range -= bound;
-        rc->code -= bound;
-        *p = (uint16_t)(ttt - (ttt >> 5));
-        bit = 1;
-    }
-    if (rc->range < LZMA_TOP_VALUE) {
-        rc->range <<= 8;
-        rc->code = (rc->code << 8) | (rc->cur < rc->end ? *rc->cur++ : 0u);
-    }
-    return bit;
-}
+#define LZMA_IF_BIT_0(p) \
+    ttt = *(p); \
+    bound = (range >> 11) * ttt; \
+    if (code < bound)
 
-static __attribute__((noinline)) uint32_t gape_lzma_tree(
-    struct gape_lzma_rc *rc, uint16_t *probs, uint32_t limit
-) {
-    uint32_t sym = 1u;
-    do {
-        sym = (sym << 1) | gape_lzma_bit(rc, probs + sym);
-    } while (sym < limit);
-    return sym - limit;
-}
+#define LZMA_UPDATE_0(p) do { \
+    range = bound; \
+    *(p) = (uint16_t)(ttt + ((2048u - ttt) >> 5)); \
+    LZMA_NORM(); \
+} while (0)
 
-static __attribute__((noinline)) uint32_t gape_lzma_rev_tree(
-    struct gape_lzma_rc *rc, uint16_t *probs, int bits
-) {
-    uint32_t m = 1u, out = 0u;
-    for (int i = 0; i < bits; i++) {
-        uint32_t bit = gape_lzma_bit(rc, probs + m);
-        m = (m << 1) | bit;
-        out |= bit << i;
-    }
-    return out;
-}
+#define LZMA_UPDATE_1(p) do { \
+    range -= bound; \
+    code -= bound; \
+    *(p) = (uint16_t)(ttt - (ttt >> 5)); \
+    LZMA_NORM(); \
+} while (0)
+
+#define LZMA_GET_BIT(p, out) do { \
+    LZMA_IF_BIT_0(p) { LZMA_UPDATE_0(p); (out) = ((out) << 1); } \
+    else             { LZMA_UPDATE_1(p); (out) = ((out) << 1) | 1u; } \
+} while (0)
+
+#define LZMA_TREE_DECODE(probs, limit, sym) do { \
+    (sym) = 1u; \
+    do { LZMA_GET_BIT((probs) + (sym), sym); } while ((sym) < (limit)); \
+    (sym) -= (limit); \
+} while (0)
 
 /*
  * Decode a raw LZMA1 stream src[0..src_len) with properties byte `prop`
  * directly into dst[0..dst_len).
  * Returns 0 on success, -1 on error.
  */
-static __attribute__((noinline)) int gape_lzma1_decode(
+static int gape_lzma1_decode(
     struct gape_lzma_state *st,
     uint8_t *dst, size_t dst_len,
     const uint8_t *src, size_t src_len,
@@ -117,22 +103,24 @@ static __attribute__((noinline)) int gape_lzma1_decode(
     uint16_t *init_p = (uint16_t *)st;
     for (size_t i = 0; i < n_probs; i++) init_p[i] = LZMA_PROB_INIT;
 
-    struct gape_lzma_rc rc;
-    rc.cur = src + 5;
-    rc.end = src + src_len;
-    rc.range = 0xFFFFFFFFu;
-    rc.code = ((uint32_t)src[1] << 24) | ((uint32_t)src[2] << 16) |
-              ((uint32_t)src[3] << 8)  | (uint32_t)src[4];
+    const uint8_t *cur = src + 5;
+    const uint8_t *end = src + src_len;
+    uint32_t range = 0xFFFFFFFFu;
+    uint32_t code = ((uint32_t)src[1] << 24) | ((uint32_t)src[2] << 16) |
+                    ((uint32_t)src[3] << 8)  | (uint32_t)src[4];
 
     uint32_t pb_mask = (1u << pb) - 1u;
     uint32_t lp_mask = (1u << lp) - 1u;
     uint32_t state = 0;
     uint32_t rep0 = 1, rep1 = 1, rep2 = 1, rep3 = 1;
     size_t pos = 0;
+    uint32_t ttt, bound;
 
     while (pos < dst_len) {
         uint32_t pos_state = (uint32_t)pos & pb_mask;
-        if (!gape_lzma_bit(&rc, &st->is_match[state][pos_state])) {
+        uint16_t *p = &st->is_match[state][pos_state];
+        LZMA_IF_BIT_0(p) {
+            LZMA_UPDATE_0(p);
             uint8_t prev = (pos > 0) ? dst[pos - 1] : 0;
             uint32_t lit_idx = (((uint32_t)pos & lp_mask) << lc) + ((uint32_t)prev >> (8 - lc));
             uint16_t *lp_tab = st->lit_probs + 768u * lit_idx;
@@ -144,43 +132,69 @@ static __attribute__((noinline)) int gape_lzma1_decode(
                 do {
                     match_b <<= 1;
                     uint32_t bit = match_b & offs;
-                    uint32_t b = gape_lzma_bit(&rc, lp_tab + offs + bit + sym);
-                    sym = (sym << 1) | b;
-                    offs &= b ? bit : ~bit;
+                    uint16_t *pp = lp_tab + offs + bit + sym;
+                    LZMA_IF_BIT_0(pp) {
+                        LZMA_UPDATE_0(pp);
+                        sym <<= 1;
+                        offs &= ~bit;
+                    } else {
+                        LZMA_UPDATE_1(pp);
+                        sym = (sym << 1) | 1u;
+                        offs &= bit;
+                    }
                 } while (sym < 0x100u);
             } else {
-                sym = gape_lzma_tree(&rc, lp_tab, 0x100u);
+                do {
+                    LZMA_GET_BIT(lp_tab + sym, sym);
+                } while (sym < 0x100u);
             }
             dst[pos++] = (uint8_t)sym;
             state = (state < 4) ? 0 : (state < 10 ? state - 3 : state - 6);
         } else {
+            LZMA_UPDATE_1(p);
             uint32_t len;
             struct gape_lzma_len_dec *ld;
             int is_rep_branch = 0;
-            if (!gape_lzma_bit(&rc, &st->is_rep[state])) {
+            p = &st->is_rep[state];
+            LZMA_IF_BIT_0(p) {
+                LZMA_UPDATE_0(p);
                 rep3 = rep2;
                 rep2 = rep1;
                 rep1 = rep0;
                 ld = &st->match_len;
                 state = (state < 7) ? 7 : 10;
             } else {
+                LZMA_UPDATE_1(p);
                 is_rep_branch = 1;
-                if (!gape_lzma_bit(&rc, &st->is_rep_g0[state])) {
-                    if (!gape_lzma_bit(&rc, &st->is_rep0_long[state][pos_state])) {
+                p = &st->is_rep_g0[state];
+                LZMA_IF_BIT_0(p) {
+                    LZMA_UPDATE_0(p);
+                    p = &st->is_rep0_long[state][pos_state];
+                    LZMA_IF_BIT_0(p) {
+                        LZMA_UPDATE_0(p);
                         if (rep0 > pos) return -1;
                         dst[pos] = dst[pos - rep0];
                         pos++;
                         state = (state < 7) ? 9 : 11;
                         continue;
+                    } else {
+                        LZMA_UPDATE_1(p);
                     }
                 } else {
+                    LZMA_UPDATE_1(p);
                     uint32_t dist;
-                    if (!gape_lzma_bit(&rc, &st->is_rep_g1[state])) {
+                    p = &st->is_rep_g1[state];
+                    LZMA_IF_BIT_0(p) {
+                        LZMA_UPDATE_0(p);
                         dist = rep1;
                     } else {
-                        if (!gape_lzma_bit(&rc, &st->is_rep_g2[state])) {
+                        LZMA_UPDATE_1(p);
+                        p = &st->is_rep_g2[state];
+                        LZMA_IF_BIT_0(p) {
+                            LZMA_UPDATE_0(p);
                             dist = rep2;
                         } else {
+                            LZMA_UPDATE_1(p);
                             dist = rep3;
                             rep3 = rep2;
                         }
@@ -194,38 +208,69 @@ static __attribute__((noinline)) int gape_lzma1_decode(
             }
 
             /* Decode length */
-            if (!gape_lzma_bit(&rc, &ld->choice)) {
-                len = gape_lzma_tree(&rc, ld->low[pos_state], 8u) + 2u;
-            } else if (!gape_lzma_bit(&rc, &ld->choice2)) {
-                len = gape_lzma_tree(&rc, ld->mid[pos_state], 8u) + 10u;
+            p = &ld->choice;
+            LZMA_IF_BIT_0(p) {
+                LZMA_UPDATE_0(p);
+                LZMA_TREE_DECODE(ld->low[pos_state], 8u, len);
+                len += 2u;
             } else {
-                len = gape_lzma_tree(&rc, ld->high, 256u) + 18u;
+                LZMA_UPDATE_1(p);
+                p = &ld->choice2;
+                LZMA_IF_BIT_0(p) {
+                    LZMA_UPDATE_0(p);
+                    LZMA_TREE_DECODE(ld->mid[pos_state], 8u, len);
+                    len += 10u;
+                } else {
+                    LZMA_UPDATE_1(p);
+                    LZMA_TREE_DECODE(ld->high, 256u, len);
+                    len += 18u;
+                }
             }
 
             if (!is_rep_branch) {
                 uint32_t len_state = (len - 2u < 4u) ? (len - 2u) : 3u;
-                uint32_t slot = gape_lzma_tree(&rc, st->pos_slot[len_state], 64u);
+                uint32_t slot;
+                LZMA_TREE_DECODE(st->pos_slot[len_state], 64u, slot);
                 if (slot < 4u) {
                     rep0 = slot + 1u;
                 } else {
                     int num_bits = (int)((slot >> 1) - 1u);
                     uint32_t dist = (2u | (slot & 1u)) << num_bits;
                     if (slot < 14u) {
-                        dist |= gape_lzma_rev_tree(&rc, st->spec_pos + dist - slot, num_bits);
+                        uint16_t *sp = st->spec_pos + dist - slot;
+                        uint32_t m = 1u;
+                        for (int i = 0; i < num_bits; i++) {
+                            LZMA_IF_BIT_0(sp + m) {
+                                LZMA_UPDATE_0(sp + m);
+                                m <<= 1;
+                            } else {
+                                LZMA_UPDATE_1(sp + m);
+                                m = (m << 1) | 1u;
+                                dist |= 1u << i;
+                            }
+                        }
                     } else {
                         int d_bits = num_bits - 4;
                         uint32_t direct = 0;
                         for (int i = 0; i < d_bits; i++) {
-                            rc.range >>= 1;
-                            uint32_t t = (rc.code - rc.range) >> 31;
-                            rc.code -= rc.range & (t - 1u);
+                            range >>= 1;
+                            uint32_t t = (code - range) >> 31;
+                            code -= range & (t - 1u);
                             direct = (direct << 1) | (1u - t);
-                            if (rc.range < LZMA_TOP_VALUE) {
-                                rc.range <<= 8;
-                                rc.code = (rc.code << 8) | (rc.cur < rc.end ? *rc.cur++ : 0u);
+                            LZMA_NORM();
+                        }
+                        dist += direct << 4;
+                        uint32_t m = 1u;
+                        for (int i = 0; i < 4; i++) {
+                            LZMA_IF_BIT_0(st->align + m) {
+                                LZMA_UPDATE_0(st->align + m);
+                                m <<= 1;
+                            } else {
+                                LZMA_UPDATE_1(st->align + m);
+                                m = (m << 1) | 1u;
+                                dist |= 1u << i;
                             }
                         }
-                        dist += (direct << 4) | gape_lzma_rev_tree(&rc, st->align, 4);
                         if (dist == 0xFFFFFFFFu) {
                             break;
                         }
@@ -239,10 +284,23 @@ static __attribute__((noinline)) int gape_lzma1_decode(
             uint8_t *d = dst + pos;
             const uint8_t *s = d - rep0;
             pos += len;
+            if (rep0 >= 8 && len >= 8) {
+                while (len >= 8) {
+                    __builtin_memcpy(d, s, 8);
+                    d += 8; s += 8; len -= 8;
+                }
+            }
             while (len--) *d++ = *s++;
         }
     }
     return (pos == dst_len) ? 0 : -1;
 }
+
+#undef LZMA_NORM
+#undef LZMA_IF_BIT_0
+#undef LZMA_UPDATE_0
+#undef LZMA_UPDATE_1
+#undef LZMA_GET_BIT
+#undef LZMA_TREE_DECODE
 
 #endif /* GAPE_LZMADEC_H */

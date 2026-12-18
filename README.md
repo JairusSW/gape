@@ -30,7 +30,7 @@
 ## Why gape?
 
 * **100% Go & TinyGo compatible.** No custom libc, no CGO, and no external C toolchains — your existing `go` code and standard library *just work*.
-* **Smaller than a single native binary.** Optimal-DP LZMA1 + suffix-array executable delta (`EXDiff`) + ARM64/x86-64 BCJ shrinks a 5-platform Go APE (`windows/amd64`, `linux/{amd64,arm64}`, `darwin/{amd64,arm64}`) to **smaller than a single standalone `darwin/arm64` binary** (~1.5 MiB for small CLIs, ~4.9 MiB vs 6.0 MiB for HTTP servers).
+* **Tiny multi-platform binaries.** Optimal-DP LZMA1 + suffix-array executable delta (`EXDiff`) + ARM64/x86-64 BCJ shrinks a 5-platform Go APE (`windows/amd64`, `linux/{amd64,arm64}`, `darwin/{amd64,arm64}`) to **~1.67 MiB** for small CLIs and **~5.3 MiB** for 6 MiB HTTP servers (**smaller than a single standalone `darwin/arm64` binary**!).
 * **Zero-disk-write in-memory execution.** All platforms (Windows, macOS, Linux, FreeBSD) decode and map payloads directly into RAM with _0 bytes_ written to disk; pass `--compress zstd` for fastest startup or `--fast-windows` for _0.00 ms_ uncompressed Windows PE startup.
 * **Built-in `/zip` virtual filesystem.** Every `.com` binary is also a valid PKZIP archive — bundle assets with `--asset` and read them from any OS via `gape/zipfs`.
 * **Drop-in CLI & 1-line Go API.** Swap `go build` for `gape build`, pack binaries from any compiler with `gape pack`, or embed `gape.Build(...)` in your own toolchain.

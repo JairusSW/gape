@@ -21,7 +21,7 @@ import (
 
 // LoaderVersion identifies the on-disk cache filename (.gape-ldr-<version>)
 // shared across all default (LZMA / uncompressed) gape executables on a host.
-const LoaderVersion = "7l"
+const LoaderVersion = "8l"
 
 // ZstdLoaderVersion identifies the on-disk cache filename for --compress=zstd executables.
 const ZstdLoaderVersion = "7z"
