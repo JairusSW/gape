@@ -852,20 +852,21 @@ static int decompress_zstd_buf(
     return 0;
 }
 
-static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
+static uint8_t *decompress_zstd_rec(
+    const uint8_t *fbytes, uint64_t file_size,
+    const struct gape_entry *e, const char *hdr, size_t hdr_len,
+    int apply_bcj, int depth
+) {
+    if (depth > 4) return MAP_FAILED;
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return MAP_FAILED;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return MAP_FAILED;
-
-    void *file_map = mmap(NULL, (size_t)file_size, PROT_READ, MAP_PRIVATE, sfd, 0);
-    if (file_map == MAP_FAILED) return MAP_FAILED;
-    const uint8_t *fbytes = (const uint8_t *)file_map;
 
     const uint8_t *dict_ptr = NULL;
     size_t dict_len = 0;
     uint8_t *dict_alloc = NULL;
     size_t dict_alloc_len = 0;
     int dict_mode = e->dflags & GAPE_DICT_ZSTD;
-    int bcj_arm64 = (e->dflags & GAPE_FILTER_BCJ_ARM64) != 0;
+    int bcj = apply_bcj && ((e->dflags & GAPE_FILTER_BCJ) != 0);
     int exdiff = (e->dflags & GAPE_FILTER_EXDIFF) != 0;
 
     if (e->dlen > 0) {
@@ -873,31 +874,25 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
             dict_ptr = fbytes + e->doff;
             dict_len = (size_t)e->dlen;
         } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
-            const uint8_t *sub_dict = NULL;
-            size_t sub_dict_len = 0;
-            uint64_t sub_doff = 0, sub_dlen = 0;
-            int sub_exdiff = 0;
-            if (hdr && gape_find_raw_dict_for_off(hdr, hdr_len, e->doff, &sub_doff, &sub_dlen, &sub_exdiff) &&
-                sub_doff <= file_size && sub_dlen <= file_size - sub_doff) {
-                sub_dict = fbytes + sub_doff;
-                sub_dict_len = (size_t)sub_dlen;
+            struct gape_entry sub;
+            if (hdr && gape_find_entry_by_off(hdr, hdr_len, e->doff, &sub)) {
+                uint8_t *dm = decompress_zstd_rec(fbytes, file_size, &sub, hdr, hdr_len, 0, depth + 1);
+                if (dm == MAP_FAILED) return MAP_FAILED;
+                dict_alloc = dm;
+                dict_alloc_len = (size_t)sub.raw;
+            } else {
+                void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (dm == MAP_FAILED) return MAP_FAILED;
+                if (decompress_zstd_buf((uint8_t *)dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, NULL, 0, 0, 0) != 0) {
+                    munmap(dm, (size_t)e->draw);
+                    return MAP_FAILED;
+                }
+                dict_alloc = (uint8_t *)dm;
+                dict_alloc_len = (size_t)e->draw;
             }
-            void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (dm == MAP_FAILED) {
-                munmap(file_map, (size_t)file_size);
-                return MAP_FAILED;
-            }
-            if (decompress_zstd_buf((uint8_t *)dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, sub_dict, sub_dict_len, 0, sub_exdiff) != 0) {
-                munmap(dm, (size_t)e->draw);
-                munmap(file_map, (size_t)file_size);
-                return MAP_FAILED;
-            }
-            dict_alloc = (uint8_t *)dm;
-            dict_alloc_len = (size_t)e->draw;
             dict_ptr = dict_alloc;
             dict_len = dict_alloc_len;
         } else {
-            munmap(file_map, (size_t)file_size);
             return MAP_FAILED;
         }
     }
@@ -905,20 +900,24 @@ static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct 
     void *out = mmap(NULL, (size_t)e->raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (out == MAP_FAILED) {
         if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
-        munmap(file_map, (size_t)file_size);
         return MAP_FAILED;
     }
 
-    int rc = decompress_zstd_buf((uint8_t *)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len, bcj_arm64, exdiff);
-
+    int rc = decompress_zstd_buf((uint8_t *)out, (size_t)e->raw, fbytes + e->off, (size_t)e->len, dict_ptr, dict_len, bcj, exdiff);
     if (dict_alloc) munmap(dict_alloc, dict_alloc_len);
-    munmap(file_map, (size_t)file_size);
-
     if (rc != 0) {
         munmap(out, (size_t)e->raw);
         return MAP_FAILED;
     }
     return (uint8_t *)out;
+}
+
+static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
+    void *file_map = mmap(NULL, (size_t)file_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+    if (file_map == MAP_FAILED) return MAP_FAILED;
+    uint8_t *out = decompress_zstd_rec((const uint8_t *)file_map, file_size, e, hdr, hdr_len, 1, 0);
+    munmap(file_map, (size_t)file_size);
+    return out;
 }
 
 /*

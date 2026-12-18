@@ -140,28 +140,33 @@ static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *ke
 }
 
 /*
- * Find a raw (non-Zstd) dictionary attached to the #z: entry whose payload starts at target_off.
- * Enables 2-level dict chains (e.g. windows/amd64 PE -> darwin/arm64 -> linux/arm64) with zero
- * extra header bytes. Returns 1 if found, 0 otherwise.
+ * Find the #z: entry whose payload starts at target_off.
+ * Enables arbitrary multi-level dict chains (e.g. windows/amd64 -> darwin/arm64 -> linux/arm64,
+ * or windows/amd64 -> linux/amd64 -> darwin/amd64) with zero extra header bytes.
+ * Returns 1 if found, 0 otherwise.
  */
-static inline int gape_find_raw_dict_for_off(
-    const char *hdr, size_t n, uint64_t target_off, uint64_t *out_doff, uint64_t *out_dlen, int *out_exdiff
+static inline int gape_find_entry_by_off(
+    const char *hdr, size_t n, uint64_t target_off, struct gape_entry *out
 ) {
     const char *end = hdr + n;
     for (const char *cur = hdr; cur + 72 <= end; cur++) {
         if ((cur == hdr || cur[-1] == '\n') && cur[0] == '#' && cur[1] == 'z' && cur[2] == ':' && cur[5] == ' ') {
             const char *p = cur + 6;
-            uint64_t off = 0, doff = 0, dlen = 0;
-            if (gape_parse_hex_fixed(p + 0, 8, &off) == 0 && off == target_off &&
-                p[49] >= '0' && p[49] <= '9' &&
-                ((p[49] - '0') & GAPE_DICT_ZSTD) == GAPE_DICT_RAW &&
-                gape_parse_hex_fixed(p + 25, 8, &doff) == 0 &&
-                gape_parse_hex_fixed(p + 33, 8, &dlen) == 0 && dlen > 0) {
-                *out_doff = doff;
-                *out_dlen = dlen;
-                if (out_exdiff) *out_exdiff = ((p[49] - '0') & GAPE_FILTER_EXDIFF) != 0;
-                return 1;
-            }
+            uint64_t off = 0;
+            if (gape_parse_hex_fixed(p + 0, 8, &off) != 0 || off != target_off) continue;
+            if (gape_parse_hex_fixed(p + 8,  8, &out->len)  != 0) continue;
+            if (gape_parse_hex_fixed(p + 16, 8, &out->raw)  != 0) continue;
+            if (p[24] < '0' || p[24] > '9') continue;
+            out->off  = off;
+            out->comp = p[24] - '0';
+            if (gape_parse_hex_fixed(p + 25, 8, &out->doff) != 0) continue;
+            if (gape_parse_hex_fixed(p + 33, 8, &out->dlen) != 0) continue;
+            if (gape_parse_hex_fixed(p + 41, 8, &out->draw) != 0) continue;
+            if (p[49] < '0' || p[49] > '9') continue;
+            out->dflags = p[49] - '0';
+            for (int i = 0; i < 16; i++) out->hash[i] = p[50 + i];
+            out->hash[16] = '\0';
+            return 1;
         }
     }
     return 0;

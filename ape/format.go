@@ -512,26 +512,31 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Pick one primary Unix Zstd base target per arch (even if Windows PE covers that arch,
-	// because Unix SysV siblings like darwin/amd64 vs linux/amd64 share ABI/calling conventions
-	// and can chain cleanly through our 2-level dict loader!).
-	// Preference: linux -> darwin -> freebsd for winArch (so linux/amd64 stays 1-level fast on Linux),
-	// and darwin -> linux -> freebsd for non-winArch (so darwin/arm64 stays 1-level fast on macOS).
+	// Pick primary Zstd base target per arch, plus a cross-arch root (prefer windows/amd64
+	// or linux/amd64) and a Unix amd64 base (linux/amd64) so:
+	// - linux/amd64 diffs against windows/amd64
+	// - darwin/amd64 (and freebsd/amd64) can diff against linux/amd64 (Unix SysV twin!)
+	// - darwin/arm64 can diff against windows/amd64 (cross-ISA .rodata/.gopclntab!)
+	// - linux/arm64 diffs against darwin/arm64
 	archBaseIdx := map[string]int{}
+	unixAmd64BaseIdx := -1
+	rootBaseIdx := -1
 	for i := range prepared {
 		if prepared[i].compression != CompressionZstd {
 			continue
 		}
 		arch := prepared[i].arch
 		cur, exists := archBaseIdx[arch]
-		if arch == winArch {
-			if !exists || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[cur].os) {
-				archBaseIdx[arch] = i
+		if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
+			archBaseIdx[arch] = i
+		}
+		if arch == "amd64" && prepared[i].os != "windows" {
+			if unixAmd64BaseIdx < 0 || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[unixAmd64BaseIdx].os) {
+				unixAmd64BaseIdx = i
 			}
-		} else {
-			if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
-				archBaseIdx[arch] = i
-			}
+		}
+		if rootBaseIdx < 0 || (prepared[i].os == "windows" && prepared[i].arch == "amd64") {
+			rootBaseIdx = i
 		}
 	}
 
@@ -576,6 +581,16 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		if bi, ok := archBaseIdx[prepared[i].arch]; ok && bi != i {
 			if len(transformed[bi]) > 0 && len(transformed[bi]) <= maxZstdDictBytes {
 				needArchIdx[bi] = true
+			}
+		}
+		if prepared[i].arch == "amd64" && unixAmd64BaseIdx >= 0 && unixAmd64BaseIdx != i && prepared[i].os != "windows" {
+			if len(transformed[unixAmd64BaseIdx]) > 0 && len(transformed[unixAmd64BaseIdx]) <= maxZstdDictBytes {
+				needArchIdx[unixAmd64BaseIdx] = true
+			}
+		}
+		if len(peDict) == 0 && rootBaseIdx >= 0 && rootBaseIdx != i && archBaseIdx[prepared[i].arch] == i {
+			if len(transformed[rootBaseIdx]) > 0 && len(transformed[rootBaseIdx]) <= maxZstdDictBytes {
+				needArchIdx[rootBaseIdx] = true
 			}
 		}
 	}
@@ -647,14 +662,30 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 					baseIdx int
 				}
 				var cands []dictCand
-				if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
+				addCand := func(bi int) {
+					if bi < 0 || bi == idx {
+						return
+					}
+					for _, ex := range cands {
+						if ex.baseIdx == bi {
+							return
+						}
+					}
 					rawBase := transformed[bi]
 					if len(rawBase) > 0 && len(rawBase) <= maxZstdDictBytes {
 						cands = append(cands, dictCand{dict: rawBase, sidx: archSuffixIdx[bi], baseIdx: bi})
 					}
 				}
+				if p.arch == "amd64" && p.os != "windows" && unixAmd64BaseIdx >= 0 && unixAmd64BaseIdx != idx {
+					addCand(unixAmd64BaseIdx)
+				}
+				if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
+					addCand(bi)
+				}
 				if len(peDict) > 0 && (p.arch == winArch || len(cands) == 0) {
 					cands = append(cands, dictCand{dict: peDict, sidx: peSuffixIdx, baseIdx: dictBaseWindowsPE})
+				} else if len(peDict) == 0 && len(cands) == 0 && rootBaseIdx >= 0 && rootBaseIdx != idx {
+					addCand(rootBaseIdx)
 				}
 
 				best := plain
@@ -865,6 +896,13 @@ func decompressEntry(apeData []byte, entry ManifestEntry, allEntries []ManifestE
 }
 
 func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []ManifestEntry, dictCache map[int64][]byte) ([]byte, error) {
+	return decompressEntryRec(apeData, entry, allEntries, dictCache, true, 0)
+}
+
+func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []ManifestEntry, dictCache map[int64][]byte, applyBCJ bool, depth int) ([]byte, error) {
+	if depth > 4 {
+		return nil, fmt.Errorf("entry %s/%s dictionary chain too deep", entry.OS, entry.Arch)
+	}
 	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset > int64(len(apeData))-entry.CompressedSize {
 		return nil, fmt.Errorf("entry %s/%s out of bounds", entry.OS, entry.Arch)
 	}
@@ -903,22 +941,18 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 				if cached, ok := dictCache[entry.DictOffset]; ok {
 					dict = cached
 				} else {
-					var subDict []byte
-					subEXDiff := false
-					for _, other := range allEntries {
-						if other.Offset == entry.DictOffset && other.DictSize > 0 && !other.DictCompressed {
-							if other.DictOffset >= 0 && other.DictOffset <= int64(len(apeData))-other.DictSize {
-								subDict = apeData[other.DictOffset : other.DictOffset+other.DictSize]
-							}
-							subEXDiff = filterHasEXDiff(other.Filter)
+					var found *ManifestEntry
+					for i := range allEntries {
+						if allEntries[i].Offset == entry.DictOffset && allEntries[i].Role != "pe" && allEntries[i].Role != "bios" {
+							found = &allEntries[i]
 							break
 						}
 					}
 					var err error
-					if subEXDiff {
-						dict, err = exdiffDecompress(dslice, subDict, entry.DictUncompressedSize)
+					if found != nil {
+						dict, err = decompressEntryRec(apeData, *found, allEntries, dictCache, false, depth+1)
 					} else {
-						dict, err = decompressZstd(dslice, subDict, entry.DictUncompressedSize)
+						dict, err = decompressZstd(dslice, nil, entry.DictUncompressedSize)
 					}
 					if err != nil {
 						return nil, fmt.Errorf("decompress base dictionary for %s/%s: %w", entry.OS, entry.Arch, err)
@@ -941,11 +975,13 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 		if err != nil {
 			return nil, err
 		}
-		switch entry.Filter {
-		case FilterBCJARM64, FilterEXDiffBCJARM64:
-			bcjARM64Decode(out)
-		case FilterBCJX86, FilterEXDiffBCJX86:
-			bcjX86DecodeChunked(out)
+		if applyBCJ {
+			switch entry.Filter {
+			case FilterBCJARM64, FilterEXDiffBCJARM64:
+				bcjARM64Decode(out)
+			case FilterBCJX86, FilterEXDiffBCJX86:
+				bcjX86DecodeChunked(out)
+			}
 		}
 		return out, nil
 	default:
