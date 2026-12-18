@@ -741,7 +741,7 @@ static void *zstd_frame_worker(void *arg) {
         }
         j->written = w;
     } else if (j->bcj_arm64) {
-        gape_bcj_arm64_decode_at(j->dst, j->dst_len, j->dst_off);
+        gape_bcj_decode_at(j->dst, j->dst_len, j->dst_off);
     }
     j->ok = 1;
     return NULL;
@@ -847,7 +847,7 @@ static int decompress_zstd_buf(
     }
     if (ZSTD_isError(rn) || rn != out_len) return -1;
     if (bcj_arm64) {
-        gape_bcj_arm64_decode_at(out, out_len, 0);
+        gape_bcj_decode_at(out, out_len, 0);
     }
     return 0;
 }

@@ -125,3 +125,36 @@ func TestEXDiffRoundTripAndCompression(t *testing.T) {
 		t.Fatalf("EXDiff round-trip mismatch")
 	}
 }
+
+func TestBCJX86RoundTrip(t *testing.T) {
+	rng := rand.New(rand.NewSource(123))
+	for _, size := range []int{0, 4, 5, 64, 4095, 4096, 65536, 600 << 10} {
+		orig := make([]byte, size)
+		for i := 0; i < size; i++ {
+			switch i % 11 {
+			case 0:
+				orig[i] = 0xE8 // CALL rel32
+			case 5:
+				orig[i] = 0xE9 // JMP rel32
+			case 4, 9:
+				if rng.Intn(2) == 0 {
+					orig[i] = 0x00
+				} else {
+					orig[i] = 0xFF
+				}
+			default:
+				orig[i] = byte(rng.Intn(256))
+			}
+		}
+		enc := bcjX86EncodeChunked(orig)
+		if len(enc) != len(orig) {
+			t.Fatalf("size %d: len %d != %d", size, len(enc), len(orig))
+		}
+		dec := make([]byte, len(enc))
+		copy(dec, enc)
+		bcjX86DecodeChunked(dec)
+		if !bytes.Equal(dec, orig) {
+			t.Fatalf("size %d: BCJ x86 round-trip mismatch", size)
+		}
+	}
+}

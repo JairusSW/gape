@@ -364,9 +364,8 @@ func exdiffCompress(idx *suffixIndex, newData []byte) ([]byte, error) {
 
 	type span struct{ off, end int }
 	var spans []span
-	const parallelFrames = 4
 	if len(newData) >= (512 << 10) {
-		chunk := ((len(newData)+parallelFrames-1)/parallelFrames + 4095) &^ 4095
+		chunk := zstdParallelChunkSize(len(newData))
 		for off := 0; off < len(newData); off += chunk {
 			end := off + chunk
 			if end > len(newData) {

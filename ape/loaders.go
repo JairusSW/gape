@@ -16,11 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 )
 
 // LoaderVersion identifies the on-disk cache filename (.gape-ldr-<version>)
 // shared across all gape executables on a host.
-const LoaderVersion = "4"
+const LoaderVersion = "5"
 
 // Embedded native fast-loaders (gzip-compressed to minimize APE overhead;
 // decompressed once per host into ~/.cache/gape/.gape-ldr-<ver>).
@@ -39,6 +40,30 @@ var freebsdAMD64LoaderGZ []byte
 
 //go:embed loaders/freebsd_arm64.bin.gz
 var freebsdARM64LoaderGZ []byte
+
+//go:embed loaders/windows_amd64.bin.gz
+var windowsAMD64LoaderGZ []byte
+
+var (
+	winLoaderOnce sync.Once
+	winLoaderPE   []byte
+	winLoaderErr  error
+)
+
+// windowsAMD64LoaderPE returns the decompressed freestanding Windows PE64
+// self-extracting in-memory loader embedded at offset 0 of Zstd-compressed APEs.
+func windowsAMD64LoaderPE() ([]byte, error) {
+	winLoaderOnce.Do(func() {
+		gr, err := gzip.NewReader(bytes.NewReader(windowsAMD64LoaderGZ))
+		if err != nil {
+			winLoaderErr = err
+			return
+		}
+		defer gr.Close()
+		winLoaderPE, winLoaderErr = io.ReadAll(gr)
+	})
+	return winLoaderPE, winLoaderErr
+}
 
 type embeddedLoaderSpec struct {
 	zipPath string

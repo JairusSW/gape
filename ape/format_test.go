@@ -154,8 +154,25 @@ func main() { fmt.Println("pe-ok") }
 		t.Fatal("PE checksum does not cover the entire APE")
 	}
 	extracted, err := Extract(outPath, Target{OS: "windows", Arch: "amd64"})
-	if err != nil || verifyPEChecksum(extracted, manifest.PEOffset) != nil {
-		t.Fatalf("extracted PE has invalid checksum: %v", err)
+	if err != nil {
+		t.Fatalf("Extract windows/amd64: %v", err)
+	}
+	if !bytes.Equal(extracted, winBytes) {
+		t.Fatalf("extracted compressed Windows PE does not match original (%d != %d)", len(extracted), len(winBytes))
+	}
+
+	// Also verify FastWindows: true embeds the raw uncompressed PE at offset 0 with a valid PE checksum.
+	fastOut := filepath.Join(t.TempDir(), "hello_fast.com")
+	fastManifest, err := PackToFile(fastOut, []Payload{
+		{OS: "windows", Arch: "amd64", Data: winBytes},
+		{OS: "linux", Arch: "amd64", Data: []byte("\x7fELF-linux")},
+	}, Options{FastWindows: true})
+	if err != nil {
+		t.Fatalf("PackToFile FastWindows: %v", err)
+	}
+	fastExtracted, err := Extract(fastOut, Target{OS: "windows", Arch: "amd64"})
+	if err != nil || verifyPEChecksum(fastExtracted, fastManifest.PEOffset) != nil {
+		t.Fatalf("FastWindows extracted PE has invalid checksum: %v", err)
 	}
 
 	// Open the entire .com file directly with Go's debug/pe parser.

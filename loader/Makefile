@@ -10,14 +10,14 @@
 # Outputs are stored gzip-compressed (.bin.gz) so embedding them adds only ~17-34 KiB
 # to an APE file and is extracted once per host into ~/.cache/gape/.gape-ldr-3.
 
-.PHONY: all darwin linux freebsd clean
+.PHONY: all darwin linux freebsd windows clean
 
 FREESTANDING_CFLAGS = -O2 -ffreestanding -nostdlib -static \
 	-fno-stack-protector -fno-asynchronous-unwind-tables \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=4096,--image-base=0x70000000
 
-all: darwin linux freebsd
+all: darwin linux freebsd windows
 
 darwin: ../ape/loaders/darwin_universal.bin.gz
 
@@ -60,6 +60,20 @@ freebsd: ../ape/loaders/freebsd_amd64.bin.gz ../ape/loaders/freebsd_arm64.bin.gz
 	clang --target=aarch64-unknown-freebsd13 -fuse-ld=lld $(FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_arm64.bin loader_freebsd.c
 	gzip -9 -n -c ../ape/loaders/.freebsd_arm64.bin > $@
 	rm -f ../ape/loaders/.freebsd_arm64.bin
+
+windows: ../ape/loaders/windows_amd64.bin.gz
+
+../ape/loaders/windows_amd64.bin.gz: loader_windows.c gape_hdr.h third_party/zstddeclib.c
+	@mkdir -p ../ape/loaders
+	clang --target=x86_64-pc-windows-msvc -Os -ffreestanding -fno-stack-protector \
+		-mno-stack-arg-probe -Ifreestanding_inc -Wall -Wextra \
+		-c -o ../ape/loaders/.windows_amd64.obj loader_windows.c
+	lld-link /entry:gape_win_entry /subsystem:console /nodefaultlib \
+		/base:0x170000000 /fixed:no /dynamicbase /nxcompat \
+		/merge:.rdata=.text /filealign:512 /opt:ref /opt:icf \
+		/out:../ape/loaders/.windows_amd64.bin ../ape/loaders/.windows_amd64.obj
+	gzip -9 -n -c ../ape/loaders/.windows_amd64.bin > $@
+	rm -f ../ape/loaders/.windows_amd64.obj ../ape/loaders/.windows_amd64.bin
 
 clean:
 	rm -f ../ape/loaders/*.bin ../ape/loaders/*.bin.gz

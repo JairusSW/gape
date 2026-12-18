@@ -116,6 +116,8 @@ func loaderTargetCode(osName, arch string) string {
 		return "fa"
 	case "freebsd/amd64":
 		return "fx"
+	case "windows/amd64":
+		return "wx"
 	default:
 		return ""
 	}
@@ -266,10 +268,10 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		if e.dictCompressed {
 			df |= 1
 		}
-		if e.filter == FilterBCJARM64 || e.filter == FilterEXDiffBCJARM64 {
+		if filterHasBCJ(e.filter) {
 			df |= 2
 		}
-		if e.filter == FilterEXDiff || e.filter == FilterEXDiffBCJARM64 {
+		if filterHasEXDiff(e.filter) {
 			df |= 4
 		}
 		fmt.Fprintf(&b, "#z:%s %08x%08x%08x%d%08x%08x%08x%d%s\n",
@@ -337,6 +339,9 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	hasNonZstd := false
 	var darwinAMD64Zstd, darwinARM64Zstd bool
 	for _, e := range cfg.entries {
+		if e.os == "windows" {
+			continue
+		}
 		if e.os == "darwin" && e.arch == "amd64" {
 			hasDarwinAMD64 = true
 			darwinAMD64Zstd = (e.compression == CompressionZstd && e.hasLoader)
@@ -357,6 +362,9 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	b.WriteString("o=;lo=;cz=0\ncase $um in\n")
 	emittedDarwinCombined := false
 	for _, e := range cfg.entries {
+		if e.os == "windows" {
+			continue
+		}
 		if e.os == "darwin" && darwinBothZstd {
 			if emittedDarwinCombined {
 				continue
@@ -490,6 +498,9 @@ func stubTargetList(cfg stubConfig) []string {
 		list = append(list, "windows/"+arch)
 	}
 	for _, e := range cfg.entries {
+		if cfg.hasWindowsPE && e.os == "windows" && e.arch == cfg.windowsArch {
+			continue
+		}
 		list = append(list, e.os+"/"+e.arch)
 	}
 	if cfg.enableBIOS {

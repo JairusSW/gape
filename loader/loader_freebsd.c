@@ -295,7 +295,13 @@ static int decompress_zstd_buf_fb(
         rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
     }
     if (ZSTD_isError(rn) || rn != out_len) return -1;
-    if (bcj_arm64) gape_bcj_arm64_decode_at(out, out_len, 0);
+    if (bcj_arm64) {
+        size_t chunk = (out_len < (512u << 10)) ? out_len : (((out_len + 3) / 4 + 4095) & ~(size_t)4095);
+        for (size_t off = 0; off < out_len; off += chunk) {
+            size_t len = (off + chunk <= out_len) ? chunk : (out_len - off);
+            gape_bcj_decode_at(out + off, len, off);
+        }
+    }
     return 0;
 }
 

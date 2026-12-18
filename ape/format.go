@@ -121,6 +121,9 @@ type Options struct {
 	AutoAssimilate bool
 	// NoLoader disables embedding the tiny native fast-loader (falling back to pure POSIX shell extraction).
 	NoLoader bool
+	// FastWindows embeds the Windows PE uncompressed at offset 0 for 0.00ms native Windows startup
+	// instead of using the ~97 KiB self-extracting Zstd PE64 loader (larger file, zero Windows decompress overhead).
+	FastWindows bool
 	// BIOS embeds a bootable 16-bit x86 Master Boot Record (sector 0, 0x55AA)
 	// in the polyglot header alongside Windows PE and POSIX shell headers.
 	BIOS bool
@@ -178,6 +181,7 @@ const (
 type preparedUnixPayload struct {
 	os               string
 	arch             string
+	role             string
 	zipPath          string
 	rawData          []byte
 	rawSHA256        string
@@ -285,17 +289,34 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 	// Note: stub length depends ONLY on target list, per-target compression mode, and loader presence
 	// (all offsets/sizes in the stub are fixed-width), so Pass 1 can run BEFORE compression and
 	// produce the immutable Windows PE section slice used as the zero-cost amd64 Zstd dictionary!
-	prepared := make([]preparedUnixPayload, len(unixPayloads))
+	compressWinPE := winPayload != nil && comp == CompressionZstd && !opts.NoLoader && !opts.FastWindows &&
+		winPayload.Arch == "amd64" && len(winPayload.Data) > (256<<10)
+
+	prepared := make([]preparedUnixPayload, 0, len(unixPayloads)+1)
 	digestHasher := sha256.New()
 	if winPayload != nil {
 		sum := sha256.Sum256(winPayload.Data)
 		digestHasher.Write(sum[:])
+		if compressWinPE {
+			prepared = append(prepared, preparedUnixPayload{
+				os:               winPayload.OS,
+				arch:             winPayload.Arch,
+				role:             "pe-zstd",
+				zipPath:          fmt.Sprintf(".gape/%s-%s.zst", winPayload.OS, winPayload.Arch),
+				rawData:          winPayload.Data,
+				rawSHA256:        hex.EncodeToString(sum[:]),
+				uncompressedSize: int64(len(winPayload.Data)),
+				compression:      CompressionZstd,
+				hasLoader:        true,
+				dictBaseIdx:      dictBaseNone,
+			})
+		}
 	}
 
 	var loaders []preparedLoader
 	loaderIndex := map[string]int{}
 
-	for i, p := range unixPayloads {
+	for _, p := range unixPayloads {
 		rawSum := sha256.Sum256(p.Data)
 		rawHex := hex.EncodeToString(rawSum[:])
 		digestHasher.Write(rawSum[:])
@@ -318,9 +339,10 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 			zipPath += ".zst"
 		}
 
-		prepared[i] = preparedUnixPayload{
+		item := preparedUnixPayload{
 			os:               p.OS,
 			arch:             p.Arch,
+			role:             "unix",
 			zipPath:          zipPath,
 			rawData:          p.Data,
 			rawSHA256:        rawHex,
@@ -337,9 +359,10 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 					data:    spec.dataGZ,
 				})
 			}
-			prepared[i].loaderZipPath = spec.zipPath
-			prepared[i].loaderSize = int64(len(spec.dataGZ))
+			item.loaderZipPath = spec.zipPath
+			item.loaderSize = int64(len(spec.dataGZ))
 		}
+		prepared = append(prepared, item)
 	}
 
 	nonce := hex.EncodeToString(digestHasher.Sum(nil))[:8]
@@ -373,7 +396,15 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 	var peRawBase uint32
 	var peSize int64
 	if winPayload != nil {
-		relocated, off, rawBase, err := relocatePE(winPayload.Data, stubPass1)
+		peSrc := winPayload.Data
+		if compressWinPE {
+			ldrPE, err := windowsAMD64LoaderPE()
+			if err != nil {
+				return nil, nil, fmt.Errorf("ape: load windows/amd64 self-extractor: %w", err)
+			}
+			peSrc = ldrPE
+		}
+		relocated, off, rawBase, err := relocatePE(peSrc, stubPass1)
 		if err != nil {
 			return nil, nil, fmt.Errorf("ape: relocate windows/%s PE: %w", winPayload.Arch, err)
 		}
@@ -386,8 +417,12 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		copy(prefix, stubPass1)
 	}
 
-	// Stage 2: compress Unix payloads (with cross-OS same-arch Zstd dictionary deduplication!).
-	if err := compressPreparedPayloads(prepared, prefix, winArch, peRawBase, peSize); err != nil {
+	// Stage 2: compress payloads (with cross-OS same-arch EXDiff/Zstd dictionary deduplication!).
+	rawPEDictArch := winArch
+	if compressWinPE {
+		rawPEDictArch = "" // Windows PE is itself compressed in prepared[0], not raw at offset 0
+	}
+	if err := compressPreparedPayloads(prepared, prefix, rawPEDictArch, peRawBase, peSize); err != nil {
 		return nil, nil, err
 	}
 
@@ -419,7 +454,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		})
 	}
 
-	if winPayload != nil {
+	if winPayload != nil && !compressWinPE {
 		winSum := sha256.Sum256(winPayload.Data)
 		manifest.Entries = append(manifest.Entries, ManifestEntry{
 			OS:               winPayload.OS,
@@ -500,13 +535,26 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Pre-apply bijective ARM64 BCJ filter to arm64 Zstd payloads before dictionary selection
-	// so sibling arm64 targets (e.g. linux/arm64 vs darwin/arm64) share BCJ-normalized .text.
+	// Pre-apply bijective BCJ filters before dictionary selection:
+	// - arm64: BL/ADRP relative-to-absolute transform
+	// - amd64 (when not diffing against a raw uncompressed PE): chunked E8/E9 x86 BCJ
 	transformed := make([][]byte, len(prepared))
 	for i := range prepared {
-		if prepared[i].compression == CompressionZstd && prepared[i].arch == "arm64" && len(prepared[i].rawData) >= 4096 {
-			transformed[i] = bcjARM64Encode(prepared[i].rawData)
-			prepared[i].filter = FilterBCJARM64
+		if prepared[i].compression == CompressionZstd && len(prepared[i].rawData) >= 4096 {
+			switch prepared[i].arch {
+			case "arm64":
+				transformed[i] = bcjARM64Encode(prepared[i].rawData)
+				prepared[i].filter = FilterBCJARM64
+			case "amd64":
+				if len(peDict) == 0 {
+					transformed[i] = bcjX86EncodeChunked(prepared[i].rawData)
+					prepared[i].filter = FilterBCJX86
+				} else {
+					transformed[i] = prepared[i].rawData
+				}
+			default:
+				transformed[i] = prepared[i].rawData
+			}
 		} else {
 			transformed[i] = prepared[i].rawData
 		}
@@ -644,9 +692,12 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 						p.dictCompressed = true
 					}
 					if usedEXDiff {
-						if p.filter == FilterBCJARM64 {
+						switch p.filter {
+						case FilterBCJARM64:
 							p.filter = FilterEXDiffBCJARM64
-						} else {
+						case FilterBCJX86:
+							p.filter = FilterEXDiffBCJX86
+						default:
 							p.filter = FilterEXDiff
 						}
 					}
@@ -705,6 +756,8 @@ func validateExtraAssets(assets []Asset) error {
 
 func baseOSPriority(osName string) int {
 	switch osName {
+	case "windows":
+		return -1
 	case "darwin":
 		return 0
 	case "linux":
@@ -761,11 +814,10 @@ func zstdBytes(src []byte, rawDict []byte) ([]byte, error) {
 	// For payloads >= 512 KiB, encode as 4 concatenated independent Zstd frames so
 	// multi-core native loaders can decompress all 4 frames in parallel (3x faster!)
 	// while remaining 100% standard Zstd for single-threaded decoders.
-	const parallelFrames = 4
 	if len(src) >= (512 << 10) {
 		var out bytes.Buffer
 		out.Grow(len(src) / 2)
-		chunk := ((len(src) + parallelFrames - 1) / parallelFrames + 4095) &^ 4095
+		chunk := zstdParallelChunkSize(len(src))
 		for off := 0; off < len(src); off += chunk {
 			end := off + chunk
 			if end > len(src) {
@@ -858,7 +910,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 							if other.DictOffset >= 0 && other.DictOffset <= int64(len(apeData))-other.DictSize {
 								subDict = apeData[other.DictOffset : other.DictOffset+other.DictSize]
 							}
-							subEXDiff = (other.Filter == FilterEXDiff || other.Filter == FilterEXDiffBCJARM64)
+							subEXDiff = filterHasEXDiff(other.Filter)
 							break
 						}
 					}
@@ -881,7 +933,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 		}
 		var out []byte
 		var err error
-		if entry.Filter == FilterEXDiff || entry.Filter == FilterEXDiffBCJARM64 {
+		if filterHasEXDiff(entry.Filter) {
 			out, err = exdiffDecompress(slice, dict, entry.UncompressedSize)
 		} else {
 			out, err = decompressZstd(slice, dict, entry.UncompressedSize)
@@ -889,8 +941,11 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 		if err != nil {
 			return nil, err
 		}
-		if entry.Filter == FilterBCJARM64 || entry.Filter == FilterEXDiffBCJARM64 {
+		switch entry.Filter {
+		case FilterBCJARM64, FilterEXDiffBCJARM64:
 			bcjARM64Decode(out)
+		case FilterBCJX86, FilterEXDiffBCJX86:
+			bcjX86DecodeChunked(out)
 		}
 		return out, nil
 	default:

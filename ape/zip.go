@@ -180,10 +180,14 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 			p.dictRawSize = base.uncompressedSize
 			p.dictCompressed = true
 		}
+		role := p.role
+		if role == "" {
+			role = "unix"
+		}
 		manifest.Entries = append(manifest.Entries, ManifestEntry{
 			OS:                   p.os,
 			Arch:                 p.arch,
-			Role:                 "unix",
+			Role:                 role,
 			ZipPath:              p.zipPath,
 			Offset:               p.fileOffset,
 			CompressedSize:       int64(len(p.storedData)),

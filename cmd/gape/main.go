@@ -103,6 +103,7 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   --asset <[zip=]file>              Bundle an extra file into the PKZIP overlay (repeatable; readable via zipfs)
   --metadata <k=v>                  Attach metadata key=value to .gape/manifest.json (repeatable)
   --no-loader                       Do not embed native fast-loader (uses portable POSIX shell extraction)
+  --fast-windows                    Embed Windows PE uncompressed at offset 0 for 0ms startup (larger file)
   --keep-symbols                    Do not automatically strip debug symbols (-s -w / -no-debug)
   --no-control-flags                Disable --assimilate and --gape-info runtime flags
   --auto-assimilate                 Replace binary in-place with native executable on first Unix run (0ms startup thereafter)
@@ -126,6 +127,7 @@ func runBuild(args []string) error {
 		noControlFlags bool
 		autoAssimilate bool
 		noLoader       bool
+		fastWindows    bool
 		verbose        bool
 		jobs           int
 		goFlags        []string
@@ -234,6 +236,8 @@ func runBuild(args []string) error {
 			autoAssimilate = true
 		case arg == "--no-loader":
 			noLoader = true
+		case arg == "--fast-windows" || arg == "-fast-windows":
+			fastWindows = true
 		case arg == "--asset":
 			if i+1 >= len(args) {
 				return errors.New("--asset requires [zip-path=]file-path")
@@ -337,6 +341,7 @@ func runBuild(args []string) error {
 			NoControlFlags: noControlFlags,
 			AutoAssimilate: autoAssimilate,
 			NoLoader:       noLoader,
+			FastWindows:    fastWindows,
 			BIOS:           sel.BIOS,
 			BIOSCode:       biosCode,
 			BIOSMessage:    biosMessage,
@@ -360,6 +365,7 @@ func runPack(args []string) error {
 		noControlFlags bool
 		autoAssimilate bool
 		noLoader       bool
+		fastWindows    bool
 		biosFlag       bool
 		biosCode       []byte
 		biosMessage    string
@@ -397,6 +403,8 @@ func runPack(args []string) error {
 			autoAssimilate = true
 		case arg == "--no-loader":
 			noLoader = true
+		case arg == "--fast-windows" || arg == "-fast-windows":
+			fastWindows = true
 		case arg == "--asset":
 			if i+1 >= len(args) {
 				return errors.New("--asset requires [zip-path=]file-path")
@@ -522,6 +530,7 @@ func runPack(args []string) error {
 		NoControlFlags: noControlFlags,
 		AutoAssimilate: autoAssimilate,
 		NoLoader:       noLoader,
+		FastWindows:    fastWindows,
 		BIOS:           biosFlag,
 		BIOSCode:       biosCode,
 		BIOSMessage:    biosMessage,

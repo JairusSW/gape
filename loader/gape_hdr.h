@@ -38,7 +38,9 @@
 
 #define GAPE_DICT_RAW          0
 #define GAPE_DICT_ZSTD         1
+#define GAPE_FILTER_BCJ        2
 #define GAPE_FILTER_BCJ_ARM64  2
+#define GAPE_FILTER_BCJ_X86    2
 #define GAPE_FILTER_EXDIFF     4
 
 #define GAPE_GXDF_MAGIC        0x46445847u
@@ -187,6 +189,75 @@ static inline void gape_bcj_arm64_decode_at(uint8_t *buf, size_t len, size_t bas
     }
 }
 
+static inline int gape_x86_test_msbyte(uint8_t b) {
+    return b == 0x00 || b == 0xFF;
+}
+
+static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+    if (len < 5) return;
+    static const uint8_t mask_to_bit[8] = {0, 1, 2, 2, 3, 3, 3, 3};
+    static const uint8_t mask_to_allowed[8] = {1, 1, 1, 0, 1, 0, 0, 0};
+    uint32_t prev_mask = 0;
+    size_t prev_pos = (size_t)-5;
+    size_t limit = len - 5;
+    size_t i = 0;
+    while (i <= limit) {
+        if ((buf[i] & 0xFE) != 0xE8) {
+            i++;
+            continue;
+        }
+        size_t diff = i - prev_pos;
+        if (diff > 3) {
+            prev_mask = 0;
+        } else {
+            prev_mask = (prev_mask << (diff - 1)) & 7;
+            if (prev_mask != 0) {
+                if (!mask_to_allowed[prev_mask] ||
+                    gape_x86_test_msbyte(buf[i + 4 - mask_to_bit[prev_mask]])) {
+                    prev_pos = i;
+                    prev_mask = (prev_mask << 1) | 1;
+                    i++;
+                    continue;
+                }
+            }
+        }
+        prev_pos = i;
+        if (gape_x86_test_msbyte(buf[i + 4])) {
+            uint32_t src = ((uint32_t)buf[i + 4] << 24) |
+                           ((uint32_t)buf[i + 3] << 16) |
+                           ((uint32_t)buf[i + 2] << 8)  |
+                           (uint32_t)buf[i + 1];
+            uint32_t dest;
+            for (;;) {
+                dest = src - (uint32_t)(base_off + i + 5);
+                if (prev_mask == 0) break;
+                uint32_t idx = mask_to_bit[prev_mask] * 8;
+                uint8_t b = (uint8_t)(dest >> (24 - idx));
+                if (!gape_x86_test_msbyte(b)) break;
+                src = dest ^ (((uint32_t)1 << (32 - idx)) - 1);
+            }
+            buf[i + 4] = (uint8_t)(~(((dest >> 24) & 1) - 1));
+            buf[i + 3] = (uint8_t)(dest >> 16);
+            buf[i + 2] = (uint8_t)(dest >> 8);
+            buf[i + 1] = (uint8_t)dest;
+            i += 5;
+        } else {
+            prev_mask = (prev_mask << 1) | 1;
+            i++;
+        }
+    }
+}
+
+static inline void gape_bcj_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+#if defined(__aarch64__) || defined(__arm64__)
+    gape_bcj_arm64_decode_at(buf, len, base_off);
+#elif defined(__x86_64__) || defined(_M_X64)
+    gape_bcj_x86_decode_at(buf, len, base_off);
+#else
+    (void)buf; (void)len; (void)base_off;
+#endif
+}
+
 static inline uint32_t gape_rd32_le(const uint8_t *p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
@@ -257,7 +328,7 @@ static inline int gape_exdiff_apply_chunk(
     }
     if (dst_pos != out_len) return -1;
     if (bcj_arm64) {
-        gape_bcj_arm64_decode_at(dst, out_len, out_off);
+        gape_bcj_decode_at(dst, out_len, out_off);
     }
     if (out_written) *out_written = out_len;
     return 0;

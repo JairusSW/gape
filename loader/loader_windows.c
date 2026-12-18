@@ -1,0 +1,569 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
+
+/*
+ * gape zero-libc, zero-import native fast-loader for Windows (x86_64).
+ *
+ * Embedded directly at offset 0 of a compressed gape APE file (with the APE
+ * POSIX polyglot stub in the DOS stub). On startup:
+ *   1. Resolves kernel32.dll (LoadLibraryA + GetProcAddress) via PEB->Ldr walk
+ *      (zero import libraries required for cross-compilation).
+ *   2. Memory-maps the running APE executable via GetModuleFileNameW + CreateFileMappingW.
+ *   3. Parses the #z:wx metadata line in the first 4 KiB.
+ *   4. Decompresses the 4-frame Zstd + x86-64 BCJ Windows PE64 payload in parallel
+ *      using CreateThread + SIMD zstddeclib.c directly into VirtualAlloc memory
+ *      (ZERO disk writes, ZERO temp files!).
+ *   5. Maps the PE64 sections in-memory, applies base relocations if needed,
+ *      resolves imports (IAT), registers .pdata via RtlAddFunctionTable, sets
+ *      per-section VirtualProtect, frees temp buffers, and jumps to AddressOfEntryPoint.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define GAPE_FREESTANDING_MEM
+#include "gape_hdr.h"
+
+#define _byteswap_ulong(x)  __builtin_bswap32((uint32_t)(x))
+#define _byteswap_uint64(x) __builtin_bswap64((uint64_t)(x))
+
+#define ZSTD_STATIC_LINKING_ONLY
+#define ZSTD_NO_UNUSED_FUNCTIONS 1
+#define ZSTD_LEGACY_SUPPORT 0
+#define ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT 1
+#define ZSTD_DISABLE_ASM 1
+#define NDEBUG 1
+#include "third_party/zstddeclib.c"
+
+#define TARGET_KEY "#z:wx "
+
+#define GENERIC_READ            0x80000000u
+#define FILE_SHARE_READ         0x00000001u
+#define FILE_SHARE_WRITE        0x00000002u
+#define FILE_SHARE_DELETE       0x00000004u
+#define OPEN_EXISTING           3u
+#define FILE_ATTRIBUTE_NORMAL   0x00000080u
+#define FILE_MAP_READ           0x00000004u
+
+#define PAGE_NOACCESS           0x01u
+#define PAGE_READONLY           0x02u
+#define PAGE_READWRITE          0x04u
+#define PAGE_EXECUTE            0x10u
+#define PAGE_EXECUTE_READ       0x20u
+#define PAGE_EXECUTE_READWRITE  0x40u
+
+#define MEM_COMMIT              0x00001000u
+#define MEM_RESERVE             0x00002000u
+#define MEM_RELEASE             0x00008000u
+#define INFINITE                0xFFFFFFFFu
+
+#define IMAGE_SCN_MEM_EXECUTE   0x20000000u
+#define IMAGE_SCN_MEM_READ      0x40000000u
+#define IMAGE_SCN_MEM_WRITE     0x80000000u
+
+#define IMAGE_REL_BASED_ABSOLUTE 0u
+#define IMAGE_REL_BASED_HIGHLOW  3u
+#define IMAGE_REL_BASED_DIR64    10u
+
+#define DLL_PROCESS_ATTACH      1u
+
+typedef void *HANDLE;
+typedef void *HMODULE;
+typedef void *LPVOID;
+typedef const void *LPCVOID;
+typedef uint32_t DWORD;
+typedef int32_t BOOL;
+typedef uint16_t WCHAR;
+
+typedef void *(*fn_GetProcAddress)(HMODULE, const char *);
+typedef HMODULE (*fn_LoadLibraryA)(const char *);
+typedef void (*fn_ExitProcess)(DWORD);
+typedef DWORD (*fn_GetModuleFileNameW)(HMODULE, WCHAR *, DWORD);
+typedef HANDLE (*fn_CreateFileW)(const WCHAR *, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
+typedef BOOL (*fn_GetFileSizeEx)(HANDLE, int64_t *);
+typedef HANDLE (*fn_CreateFileMappingW)(HANDLE, LPVOID, DWORD, DWORD, DWORD, const WCHAR *);
+typedef LPVOID (*fn_MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, size_t);
+typedef BOOL (*fn_UnmapViewOfFile)(LPCVOID);
+typedef BOOL (*fn_CloseHandle)(HANDLE);
+typedef LPVOID (*fn_VirtualAlloc)(LPVOID, size_t, DWORD, DWORD);
+typedef BOOL (*fn_VirtualFree)(LPVOID, size_t, DWORD);
+typedef BOOL (*fn_VirtualProtect)(LPVOID, size_t, DWORD, DWORD *);
+typedef HANDLE (*fn_CreateThread)(LPVOID, size_t, DWORD (*)(LPVOID), LPVOID, DWORD, DWORD *);
+typedef DWORD (*fn_WaitForMultipleObjects)(DWORD, const HANDLE *, BOOL, DWORD);
+typedef uint8_t (*fn_RtlAddFunctionTable)(LPVOID, DWORD, uint64_t);
+
+struct win_api {
+    fn_GetProcAddress         GetProcAddress;
+    fn_LoadLibraryA           LoadLibraryA;
+    fn_ExitProcess            ExitProcess;
+    fn_GetModuleFileNameW     GetModuleFileNameW;
+    fn_CreateFileW            CreateFileW;
+    fn_GetFileSizeEx          GetFileSizeEx;
+    fn_CreateFileMappingW     CreateFileMappingW;
+    fn_MapViewOfFile          MapViewOfFile;
+    fn_UnmapViewOfFile        UnmapViewOfFile;
+    fn_CloseHandle            CloseHandle;
+    fn_VirtualAlloc           VirtualAlloc;
+    fn_VirtualFree            VirtualFree;
+    fn_VirtualProtect         VirtualProtect;
+    fn_CreateThread           CreateThread;
+    fn_WaitForMultipleObjects WaitForMultipleObjects;
+    fn_RtlAddFunctionTable    RtlAddFunctionTable;
+};
+
+static inline uint16_t rd16(const uint8_t *p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+    return v;
+}
+static inline uint32_t rd32(const uint8_t *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+static inline uint64_t rd64(const uint8_t *p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+
+static int wname_eq_ci(const WCHAR *ws, uint16_t byte_len, const char *ascii) {
+    size_t n = byte_len / 2;
+    size_t alen = gape_strlen(ascii);
+    if (n != alen) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t c = ws[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        uint16_t a = (uint8_t)ascii[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (c != a) return 0;
+    }
+    return 1;
+}
+
+static HMODULE find_kernel32(void) {
+    uint8_t *peb;
+    __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
+    if (!peb) return NULL;
+    uint8_t *ldr = *(uint8_t **)(peb + 0x18);
+    if (!ldr) return NULL;
+    uint8_t *head = ldr + 0x20; /* InMemoryOrderModuleList */
+    uint8_t *cur = *(uint8_t **)head;
+    while (cur && cur != head) {
+        uint8_t *entry = cur - 0x10;
+        HMODULE base = *(HMODULE *)(entry + 0x30);
+        uint16_t len = *(uint16_t *)(entry + 0x58);
+        const WCHAR *buf = *(const WCHAR **)(entry + 0x60);
+        if (base && buf && wname_eq_ci(buf, len, "kernel32.dll")) {
+            return base;
+        }
+        cur = *(uint8_t **)cur;
+    }
+    return NULL;
+}
+
+static void *find_export(HMODULE mod, const char *name) {
+    const uint8_t *base = (const uint8_t *)mod;
+    if (rd16(base) != 0x5A4Du) return NULL;
+    uint32_t lfanew = rd32(base + 0x3C);
+    const uint8_t *nt = base + lfanew;
+    if (rd32(nt) != 0x00004550u) return NULL;
+    uint32_t exp_rva = rd32(nt + 0x18 + 0x70);
+    if (exp_rva == 0) return NULL;
+    const uint8_t *exp = base + exp_rva;
+    uint32_t num_names = rd32(exp + 0x18);
+    const uint32_t *funcs = (const uint32_t *)(base + rd32(exp + 0x1C));
+    const uint32_t *names = (const uint32_t *)(base + rd32(exp + 0x20));
+    const uint16_t *ords  = (const uint16_t *)(base + rd32(exp + 0x24));
+    for (uint32_t i = 0; i < num_names; i++) {
+        const char *en = (const char *)(base + names[i]);
+        if (gape_streq(en, name)) {
+            uint16_t ord = ords[i];
+            return (void *)(base + funcs[ord]);
+        }
+    }
+    return NULL;
+}
+
+static int init_win_api(struct win_api *api) {
+    HMODULE k32 = find_kernel32();
+    if (!k32) return -1;
+    api->GetProcAddress = (fn_GetProcAddress)find_export(k32, "GetProcAddress");
+    api->LoadLibraryA   = (fn_LoadLibraryA)find_export(k32, "LoadLibraryA");
+    if (!api->GetProcAddress || !api->LoadLibraryA) return -1;
+
+    api->ExitProcess            = (fn_ExitProcess)api->GetProcAddress(k32, "ExitProcess");
+    api->GetModuleFileNameW     = (fn_GetModuleFileNameW)api->GetProcAddress(k32, "GetModuleFileNameW");
+    api->CreateFileW            = (fn_CreateFileW)api->GetProcAddress(k32, "CreateFileW");
+    api->GetFileSizeEx          = (fn_GetFileSizeEx)api->GetProcAddress(k32, "GetFileSizeEx");
+    api->CreateFileMappingW     = (fn_CreateFileMappingW)api->GetProcAddress(k32, "CreateFileMappingW");
+    api->MapViewOfFile          = (fn_MapViewOfFile)api->GetProcAddress(k32, "MapViewOfFile");
+    api->UnmapViewOfFile        = (fn_UnmapViewOfFile)api->GetProcAddress(k32, "UnmapViewOfFile");
+    api->CloseHandle            = (fn_CloseHandle)api->GetProcAddress(k32, "CloseHandle");
+    api->VirtualAlloc           = (fn_VirtualAlloc)api->GetProcAddress(k32, "VirtualAlloc");
+    api->VirtualFree            = (fn_VirtualFree)api->GetProcAddress(k32, "VirtualFree");
+    api->VirtualProtect         = (fn_VirtualProtect)api->GetProcAddress(k32, "VirtualProtect");
+    api->CreateThread           = (fn_CreateThread)api->GetProcAddress(k32, "CreateThread");
+    api->WaitForMultipleObjects = (fn_WaitForMultipleObjects)api->GetProcAddress(k32, "WaitForMultipleObjects");
+    api->RtlAddFunctionTable    = (fn_RtlAddFunctionTable)api->GetProcAddress(k32, "RtlAddFunctionTable");
+
+    if (!api->ExitProcess || !api->GetModuleFileNameW || !api->CreateFileW ||
+        !api->GetFileSizeEx || !api->CreateFileMappingW || !api->MapViewOfFile ||
+        !api->UnmapViewOfFile || !api->CloseHandle || !api->VirtualAlloc ||
+        !api->VirtualFree || !api->VirtualProtect) {
+        return -1;
+    }
+    return 0;
+}
+
+#define MAX_ZSTD_THREADS 4
+static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
+
+struct zstd_frame_job {
+    const uint8_t *src;
+    size_t         src_len;
+    uint8_t       *dst;
+    size_t         dst_len;
+    size_t         dst_off;
+    int            bcj_x86;
+    uint8_t       *dctx_buf;
+    size_t         dctx_buf_sz;
+    int            ok;
+};
+
+static DWORD zstd_frame_worker(LPVOID arg) {
+    struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(j->dctx_buf, j->dctx_buf_sz);
+    if (!dctx) {
+        j->ok = 0;
+        return 1;
+    }
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn = ZSTD_decompressDCtx(dctx, j->dst, j->dst_len, j->src, j->src_len);
+    if (ZSTD_isError(rn) || rn != j->dst_len) {
+        j->ok = 0;
+        return 1;
+    }
+    if (j->bcj_x86) {
+        gape_bcj_x86_decode_at(j->dst, j->dst_len, j->dst_off);
+    }
+    j->ok = 1;
+    return 0;
+}
+
+static int decompress_zstd_win(
+    const struct win_api *api,
+    uint8_t *out, size_t out_len,
+    const uint8_t *src, size_t src_len,
+    int bcj_x86
+) {
+    struct zstd_frame_job jobs[MAX_ZSTD_THREADS];
+    int nframes = 0;
+    size_t sp = 0, dp = 0;
+
+    while (sp < src_len && nframes < MAX_ZSTD_THREADS) {
+        size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
+        if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) {
+            nframes = 0;
+            break;
+        }
+        unsigned long long dcs = ZSTD_getFrameContentSize(src + sp, fcs);
+        if (dcs == ZSTD_CONTENTSIZE_UNKNOWN || dcs == ZSTD_CONTENTSIZE_ERROR || dcs > out_len - dp) {
+            nframes = 0;
+            break;
+        }
+        jobs[nframes].src = src + sp;
+        jobs[nframes].src_len = fcs;
+        jobs[nframes].dst = out + dp;
+        jobs[nframes].dst_len = (size_t)dcs;
+        jobs[nframes].dst_off = dp;
+        jobs[nframes].bcj_x86 = bcj_x86;
+        jobs[nframes].dctx_buf = g_dctx_buf[nframes];
+        jobs[nframes].dctx_buf_sz = sizeof(g_dctx_buf[0]);
+        jobs[nframes].ok = 0;
+        sp += fcs;
+        dp += (size_t)dcs;
+        nframes++;
+    }
+
+    if (nframes >= 2 && sp == src_len && dp == out_len && api->CreateThread && api->WaitForMultipleObjects) {
+        HANDLE threads[MAX_ZSTD_THREADS];
+        DWORD nthreads = 0;
+        for (int i = 1; i < nframes; i++) {
+            HANDLE h = api->CreateThread(NULL, 65536, zstd_frame_worker, &jobs[i], 0, NULL);
+            if (h) {
+                threads[nthreads++] = h;
+            } else {
+                zstd_frame_worker(&jobs[i]);
+            }
+        }
+        zstd_frame_worker(&jobs[0]);
+        if (nthreads > 0) {
+            api->WaitForMultipleObjects(nthreads, threads, 1, INFINITE);
+            for (DWORD i = 0; i < nthreads; i++) {
+                api->CloseHandle(threads[i]);
+            }
+        }
+        for (int i = 0; i < nframes; i++) {
+            if (!jobs[i].ok) return -1;
+        }
+        return 0;
+    }
+
+    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
+    if (!dctx) return -1;
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    size_t rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
+    if (ZSTD_isError(rn) || rn != out_len) return -1;
+    if (bcj_x86) {
+        gape_bcj_x86_decode_at(out, out_len, 0);
+    }
+    return 0;
+}
+
+static DWORD section_prot(uint32_t ch) {
+    int r = (ch & IMAGE_SCN_MEM_READ) != 0;
+    int w = (ch & IMAGE_SCN_MEM_WRITE) != 0;
+    int x = (ch & IMAGE_SCN_MEM_EXECUTE) != 0;
+    if (x) {
+        if (w) return PAGE_EXECUTE_READWRITE;
+        if (r) return PAGE_EXECUTE_READ;
+        return PAGE_EXECUTE;
+    }
+    if (w) return PAGE_READWRITE;
+    if (r) return PAGE_READONLY;
+    return PAGE_NOACCESS;
+}
+
+static int exec_pe_in_memory(
+    const struct win_api *api,
+    uint8_t *pe, size_t pe_len,
+    void *file_view, HANDLE hmap, HANDLE hfile
+) {
+    if (pe_len < 0x100 || rd16(pe) != 0x5A4Du) return -1;
+    uint32_t lfanew = rd32(pe + 0x3C);
+    if (lfanew > pe_len - 0x108) return -1;
+    const uint8_t *nt = pe + lfanew;
+    if (rd32(nt) != 0x00004550u) return -1;
+
+    uint16_t machine = rd16(nt + 4);
+    uint16_t num_secs = rd16(nt + 6);
+    uint16_t opt_size = rd16(nt + 20);
+    if (machine != 0x8664u || opt_size < 0x70) return -1;
+
+    const uint8_t *opt = nt + 24;
+    if (rd16(opt) != 0x020Bu) return -1; /* PE32+ */
+
+    uint32_t entry_rva  = rd32(opt + 0x10);
+    uint64_t pref_base  = rd64(opt + 0x18);
+    uint32_t img_size   = rd32(opt + 0x38);
+    uint32_t hdr_size   = rd32(opt + 0x3C);
+    uint32_t num_dd     = rd32(opt + 0x6C);
+    if (img_size == 0 || hdr_size > pe_len || hdr_size > img_size) return -1;
+
+    size_t secs_off = (size_t)(lfanew + 24 + opt_size);
+    if (secs_off + (size_t)num_secs * 40 > pe_len) return -1;
+    const uint8_t *secs = pe + secs_off;
+
+    /* Try preferred ImageBase first, fall back to any address. */
+    uint8_t *base = (uint8_t *)api->VirtualAlloc((LPVOID)(uintptr_t)pref_base, img_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!base) {
+        base = (uint8_t *)api->VirtualAlloc(NULL, img_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
+    if (!base) return -1;
+
+    /* Copy headers and all sections. */
+    memcpy(base, pe, hdr_size);
+    for (uint16_t i = 0; i < num_secs; i++) {
+        const uint8_t *sh = secs + (size_t)i * 40;
+        uint32_t va   = rd32(sh + 0x0C);
+        uint32_t rsz  = rd32(sh + 0x10);
+        uint32_t roff = rd32(sh + 0x14);
+        if (rsz > 0) {
+            if ((uint64_t)roff + rsz > pe_len || (uint64_t)va + rsz > img_size) return -1;
+            memcpy(base + va, pe + roff, rsz);
+        }
+    }
+
+    /* Apply base relocations if loaded away from preferred ImageBase. */
+    int64_t delta = (int64_t)(uintptr_t)base - (int64_t)pref_base;
+    if (delta != 0 && num_dd > 5) {
+        uint32_t rel_rva = rd32(opt + 0x70 + 5 * 8);
+        uint32_t rel_sz  = rd32(opt + 0x70 + 5 * 8 + 4);
+        if (rel_rva > 0 && rel_sz > 0 && (uint64_t)rel_rva + rel_sz <= img_size) {
+            size_t pos = 0;
+            while (pos + 8 <= rel_sz) {
+                const uint8_t *blk = base + rel_rva + pos;
+                uint32_t page_rva = rd32(blk);
+                uint32_t blk_sz   = rd32(blk + 4);
+                if (blk_sz < 8 || pos + blk_sz > rel_sz) break;
+                uint32_t count = (blk_sz - 8) / 2;
+                for (uint32_t j = 0; j < count; j++) {
+                    uint16_t ent = rd16(blk + 8 + j * 2);
+                    uint16_t typ = ent >> 12;
+                    uint16_t off = ent & 0x0FFFu;
+                    uint64_t target_rva = (uint64_t)page_rva + off;
+                    if (typ == IMAGE_REL_BASED_DIR64 && target_rva + 8 <= img_size) {
+                        uint64_t v = rd64(base + target_rva) + (uint64_t)delta;
+                        __builtin_memcpy(base + target_rva, &v, 8);
+                    } else if (typ == IMAGE_REL_BASED_HIGHLOW && target_rva + 4 <= img_size) {
+                        uint32_t v = rd32(base + target_rva) + (uint32_t)delta;
+                        __builtin_memcpy(base + target_rva, &v, 4);
+                    }
+                }
+                pos += blk_sz;
+            }
+        }
+    }
+
+    /* Resolve Import Address Table (IAT). */
+    if (num_dd > 1) {
+        uint32_t imp_rva = rd32(opt + 0x70 + 1 * 8);
+        uint32_t imp_sz  = rd32(opt + 0x70 + 1 * 8 + 4);
+        if (imp_rva > 0 && imp_sz > 0 && (uint64_t)imp_rva + imp_sz <= img_size) {
+            for (size_t off = 0; off + 20 <= imp_sz; off += 20) {
+                const uint8_t *desc = base + imp_rva + off;
+                uint32_t orig_ft = rd32(desc + 0);
+                uint32_t name_rva = rd32(desc + 12);
+                uint32_t ft_rva  = rd32(desc + 16);
+                if (name_rva == 0 && ft_rva == 0) break;
+                HMODULE dll = api->LoadLibraryA((const char *)(base + name_rva));
+                if (!dll) return -1;
+                uint32_t ilt_rva = orig_ft ? orig_ft : ft_rva;
+                uint64_t *ilt = (uint64_t *)(base + ilt_rva);
+                uint64_t *iat = (uint64_t *)(base + ft_rva);
+                for (size_t k = 0; ilt[k] != 0; k++) {
+                    void *fn;
+                    if (ilt[k] & (1ULL << 63)) {
+                        fn = api->GetProcAddress(dll, (const char *)(uintptr_t)(ilt[k] & 0xFFFFu));
+                    } else {
+                        fn = api->GetProcAddress(dll, (const char *)(base + (ilt[k] & 0x7FFFFFFFu) + 2));
+                    }
+                    if (!fn) return -1;
+                    iat[k] = (uint64_t)(uintptr_t)fn;
+                }
+            }
+        }
+    }
+
+    /* Register x64 exception unwinding table (.pdata) so Go SEH/VEH/panics work natively. */
+    if (num_dd > 3 && api->RtlAddFunctionTable) {
+        uint32_t exc_rva = rd32(opt + 0x70 + 3 * 8);
+        uint32_t exc_sz  = rd32(opt + 0x70 + 3 * 8 + 4);
+        if (exc_rva > 0 && exc_sz >= 12 && (uint64_t)exc_rva + exc_sz <= img_size) {
+            api->RtlAddFunctionTable(base + exc_rva, exc_sz / 12, (uint64_t)(uintptr_t)base);
+        }
+    }
+
+    /* Apply final per-section memory protections. */
+    DWORD old_prot = 0;
+    api->VirtualProtect(base, hdr_size, PAGE_READONLY, &old_prot);
+    for (uint16_t i = 0; i < num_secs; i++) {
+        const uint8_t *sh = secs + (size_t)i * 40;
+        uint32_t vsz = rd32(sh + 0x08);
+        uint32_t va  = rd32(sh + 0x0C);
+        uint32_t rsz = rd32(sh + 0x10);
+        uint32_t ch  = rd32(sh + 0x24);
+        uint32_t sz  = vsz > rsz ? vsz : rsz;
+        if (sz > 0 && (uint64_t)va + sz <= img_size) {
+            api->VirtualProtect(base + va, sz, section_prot(ch), &old_prot);
+        }
+    }
+
+    /* Invoke static TLS callbacks if present. */
+    if (num_dd > 9) {
+        uint32_t tls_rva = rd32(opt + 0x70 + 9 * 8);
+        uint32_t tls_sz  = rd32(opt + 0x70 + 9 * 8 + 4);
+        if (tls_rva > 0 && tls_sz >= 40 && (uint64_t)tls_rva + tls_sz <= img_size) {
+            uint64_t cb_va = rd64(base + tls_rva + 24);
+            if (cb_va) {
+                typedef void (*tls_cb_fn)(LPVOID, DWORD, LPVOID);
+                const uint64_t *cbs = (const uint64_t *)(uintptr_t)cb_va;
+                for (size_t k = 0; cbs[k] != 0; k++) {
+                    ((tls_cb_fn)(uintptr_t)cbs[k])(base, DLL_PROCESS_ATTACH, NULL);
+                }
+            }
+        }
+    }
+
+    /* Free temp decompression buffer and unmap APE file before transferring control. */
+    api->VirtualFree(pe, 0, MEM_RELEASE);
+    api->UnmapViewOfFile(file_view);
+    api->CloseHandle(hmap);
+    api->CloseHandle(hfile);
+
+    typedef void (*entry_fn)(void);
+    ((entry_fn)(base + entry_rva))();
+    api->ExitProcess(0);
+    return 0;
+}
+
+static WCHAR g_path_buf[32768];
+
+void gape_win_entry(void) {
+    struct win_api api;
+    if (init_win_api(&api) != 0) return;
+
+    DWORD plen = api.GetModuleFileNameW(NULL, g_path_buf, 32768);
+    if (plen == 0 || plen >= 32768) api.ExitProcess(125);
+
+    HANDLE hfile = api.CreateFileW(
+        g_path_buf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+    if (hfile == (HANDLE)(intptr_t)-1) api.ExitProcess(125);
+
+    int64_t fsz = 0;
+    if (!api.GetFileSizeEx(hfile, &fsz) || fsz <= 0) {
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    HANDLE hmap = api.CreateFileMappingW(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) {
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    const uint8_t *view = (const uint8_t *)api.MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+    if (!view) {
+        api.CloseHandle(hmap);
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    size_t hdr_len = (size_t)(fsz < 4096 ? fsz : 4096);
+    struct gape_entry e;
+    if (gape_parse_entry_key((const char *)view, hdr_len, TARGET_KEY, &e) != 0 ||
+        e.comp != GAPE_COMP_ZSTD || e.raw == 0 || e.len == 0 ||
+        e.off > (uint64_t)fsz || e.len > (uint64_t)fsz - e.off) {
+        api.UnmapViewOfFile(view);
+        api.CloseHandle(hmap);
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    uint8_t *decomp = (uint8_t *)api.VirtualAlloc(NULL, (size_t)e.raw, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!decomp) {
+        api.UnmapViewOfFile(view);
+        api.CloseHandle(hmap);
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    int bcj_x86 = (e.dflags & GAPE_FILTER_BCJ_X86) != 0;
+    if (decompress_zstd_win(&api, decomp, (size_t)e.raw, view + e.off, (size_t)e.len, bcj_x86) != 0) {
+        api.VirtualFree(decomp, 0, MEM_RELEASE);
+        api.UnmapViewOfFile(view);
+        api.CloseHandle(hmap);
+        api.CloseHandle(hfile);
+        api.ExitProcess(125);
+    }
+
+    exec_pe_in_memory(&api, decomp, (size_t)e.raw, (void *)view, hmap, hfile);
+    api.ExitProcess(126);
+}
