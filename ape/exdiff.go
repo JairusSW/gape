@@ -424,6 +424,10 @@ func exdiffDecompress(comp []byte, old []byte, rawSize int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return applyEXDiffStream(stream, old, rawSize)
+}
+
+func applyEXDiffStream(stream []byte, old []byte, rawSize int64) ([]byte, error) {
 
 	out := make([]byte, rawSize)
 	var written int64

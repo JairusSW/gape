@@ -58,8 +58,11 @@ type (
 
 // Payload compression modes for Unix targets.
 const (
-	// Zstd compresses Unix payloads with Zstd + cross-OS same-arch delta
-	// deduplication, decompressed directly into RAM by gape's native loaders (default).
+	// LZMA compresses payloads with 4-frame parallel LZMA1 + EXDiff + BCJ,
+	// decompressed directly into RAM by tiny (~6-28 KiB) native loaders (default).
+	LZMA Compression = ape.CompressionLZMA
+	// Zstd compresses Unix payloads with Zstd + EXDiff + BCJ, decompressed
+	// directly into RAM by gape's native SIMD loaders for fastest startup.
 	Zstd Compression = ape.CompressionZstd
 	// Gzip compresses Unix payloads with portable gzip.
 	Gzip Compression = ape.CompressionGzip

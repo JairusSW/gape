@@ -35,6 +35,11 @@
 #define GAPE_FREESTANDING_MEM
 #include "gape_hdr.h"
 
+#ifdef GAPE_USE_LZMA
+#define GAPE_ACTIVE_COMP GAPE_COMP_LZMA
+#include "third_party/lzmadec.h"
+#else
+#define GAPE_ACTIVE_COMP GAPE_COMP_ZSTD
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_NO_UNUSED_FUNCTIONS 1
 #define ZSTD_LEGACY_SUPPORT 0
@@ -42,6 +47,7 @@
 #define ZSTD_DISABLE_ASM 1
 #define NDEBUG 1
 #include "third_party/zstddeclib.c"
+#endif
 
 #define O_RDONLY       0
 #define O_WRONLY       1
@@ -370,7 +376,11 @@ static int mmap_ok(long r) {
 }
 
 #define MAX_ZSTD_THREADS 4
+#ifdef GAPE_USE_LZMA
+static struct gape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
+#else
 static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
+#endif
 static uint8_t g_worker_stacks[MAX_ZSTD_THREADS - 1][32768] __attribute__((aligned(16)));
 
 static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t sp) {
@@ -395,14 +405,25 @@ struct zstd_frame_job {
     size_t         dict_len;
     int            bcj_arm64;
     int            exdiff;
+#ifdef GAPE_USE_LZMA
+    struct gape_lzma_state *lzma_st;
+    uint8_t        lzma_prop;
+#else
     uint8_t       *dctx_buf;
     size_t         dctx_buf_sz;
+#endif
     size_t         written;
     int            ok;
 };
 
 static void zstd_frame_worker(void *arg) {
     struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
+#ifdef GAPE_USE_LZMA
+    if (gape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
+        j->ok = 0;
+        return;
+    }
+#else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(j->dctx_buf, j->dctx_buf_sz);
     if (!dctx) {
         j->ok = 0;
@@ -419,6 +440,7 @@ static void zstd_frame_worker(void *arg) {
         j->ok = 0;
         return;
     }
+#endif
     if (j->exdiff) {
         size_t w = 0;
         if (gape_exdiff_apply_chunk(j->final_out, j->final_out_len, j->dict, j->dict_len, j->dst, j->dst_len, j->bcj_arm64, &w) != 0) {
@@ -442,6 +464,40 @@ static int decompress_zstd_buf(
     int nframes = 0;
     size_t sp = 0, dp = 0;
 
+#ifdef GAPE_USE_LZMA
+    if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
+    uint32_t nf = gape_rd32_le(src + 4);
+    if (nf == 0 || nf > MAX_ZSTD_THREADS) return -1;
+    size_t data_off = GAPE_GLZM_HDR_SIZE + (size_t)nf * GAPE_GLZM_ENT_SIZE;
+    if (data_off > src_len) return -1;
+    sp = data_off;
+    for (uint32_t i = 0; i < nf; i++) {
+        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
+        size_t cl = gape_rd32_le(ent + 0);
+        size_t rl = gape_rd32_le(ent + 4);
+        uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+        if (cl < 5 || cl > src_len - sp || (!exdiff && rl > out_len - dp)) return -1;
+        jobs[i].src = src + sp;
+        jobs[i].src_len = cl;
+        jobs[i].dst = 0;
+        jobs[i].dst_len = rl;
+        jobs[i].dst_off = dp;
+        jobs[i].final_out = out;
+        jobs[i].final_out_len = out_len;
+        jobs[i].dict = dict;
+        jobs[i].dict_len = dict_len;
+        jobs[i].bcj_arm64 = bcj_arm64;
+        jobs[i].exdiff = exdiff;
+        jobs[i].lzma_st = &g_lzma_state[i];
+        jobs[i].lzma_prop = pr;
+        jobs[i].written = 0;
+        jobs[i].ok = 0;
+        sp += cl;
+        dp += rl;
+    }
+    nframes = (int)nf;
+    if (sp != src_len) return -1;
+#else
     while (sp < src_len && nframes < MAX_ZSTD_THREADS) {
         size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
         if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) {
@@ -472,6 +528,7 @@ static int decompress_zstd_buf(
         dp += (size_t)dcs;
         nframes++;
     }
+#endif
 
     if (exdiff) {
         if (nframes == 0 || sp != src_len || dp == 0) return -1;
@@ -510,9 +567,13 @@ static int decompress_zstd_buf(
         return (all_ok && total_written == out_len) ? 0 : -1;
     }
 
-    if (nframes >= 2 && sp == src_len && dp == out_len) {
+    if (nframes >= 1 && sp == src_len && dp == out_len) {
         for (int i = 0; i < nframes; i++) {
             jobs[i].dst = out + jobs[i].dst_off;
+        }
+        if (nframes == 1) {
+            zstd_frame_worker(&jobs[0]);
+            return jobs[0].ok ? 0 : -1;
         }
         int ctids[MAX_ZSTD_THREADS];
         int spawned[MAX_ZSTD_THREADS];
@@ -541,6 +602,9 @@ static int decompress_zstd_buf(
         return all_ok ? 0 : -1;
     }
 
+#ifdef GAPE_USE_LZMA
+    return -1;
+#else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
     if (!dctx) return -1;
     ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
@@ -555,6 +619,7 @@ static int decompress_zstd_buf(
         gape_bcj_decode_at(out, out_len, 0);
     }
     return 0;
+#endif
 }
 
 static uint8_t *decompress_zstd_rec(
@@ -562,7 +627,7 @@ static uint8_t *decompress_zstd_rec(
     const struct gape_entry *e, const char *hdr, size_t hdr_len,
     int apply_bcj, int depth
 ) {
-    if (depth > 4) return 0;
+    if (depth > 6) return 0;
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return 0;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return 0;
 
@@ -865,7 +930,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
         if (fsz <= 0) sys1(SYS_exit_group, 125);
 
         uint8_t *decomp = 0;
-        if (e.comp == GAPE_COMP_ZSTD) {
+        if (e.comp == GAPE_ACTIVE_COMP) {
             decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
             if (!decomp) sys1(SYS_exit_group, 125);
         } else if (e.comp != GAPE_COMP_NONE) {
@@ -951,9 +1016,9 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
         try_exec_elf_in_memory(sfd, e.off, 0, e.len, sp, arg_shift, self_path, orig_argv0);
     }
 
-    /* Fast path 2: Zstd / Zstd+Delta -> RAM -> in-memory static ELF64. */
+    /* Fast path 2: LZMA/Zstd (+Delta) -> RAM -> in-memory static ELF64. */
     uint8_t *decomp = 0;
-    if (e.comp == GAPE_COMP_ZSTD) {
+    if (e.comp == GAPE_ACTIVE_COMP) {
         long fsz = sys3(SYS_lseek, sfd, 0, SEEK_END);
         if (fsz <= 0) sys1(SYS_exit_group, 125);
         decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);

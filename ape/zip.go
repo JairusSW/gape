@@ -20,9 +20,10 @@ import (
 
 const (
 	zipLocalFileHeaderSig = 0x04034b50
-	// zipPayloadAlign aligns every Unix payload's raw data start to a 4 KiB
-	// page/block boundary so `dd bs=4096 skip=...` and mmap() have zero misalignment.
+	// zipPayloadAlign aligns uncompressed/gzip Unix payloads to a 4 KiB page/block boundary.
 	zipPayloadAlign = 4096
+	// zipLoaderAlign aligns tiny gzipped native fast-loaders to 512 bytes (cuts ~7 KiB padding).
+	zipLoaderAlign = 512
 )
 
 // makeAlignExtra builds a standard PKZIP Extra field (ID 0xFBAD) whose length
@@ -75,7 +76,7 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 			return fmt.Errorf("flush before loader %q: %w", ldr.zipPath, err)
 		}
 		localHeaderStart := buf.Len()
-		extraField := makeAlignExtra(int64(localHeaderStart), len(ldr.zipPath), zipPayloadAlign)
+		extraField := makeAlignExtra(int64(localHeaderStart), len(ldr.zipPath), zipLoaderAlign)
 		fh := &zip.FileHeader{
 			Name:               ldr.zipPath,
 			Method:             zip.Store,
@@ -123,7 +124,10 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 			return fmt.Errorf("flush before zip entry %q: %w", p.zipPath, err)
 		}
 		localHeaderStart := buf.Len()
-		extraField := makeAlignExtra(int64(localHeaderStart), len(p.zipPath), zipPayloadAlign)
+		var extraField []byte
+		if !isNativeComp(p.compression) {
+			extraField = makeAlignExtra(int64(localHeaderStart), len(p.zipPath), zipPayloadAlign)
+		}
 		fh := &zip.FileHeader{
 			Name:               p.zipPath,
 			Method:             zip.Store,

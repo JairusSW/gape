@@ -51,8 +51,11 @@ const (
 type Compression string
 
 const (
-	// CompressionZstd stores Zstd + cross-OS same-arch delta payloads decoded
-	// directly into RAM by gape's native fast-loaders (default; smallest size + instant cold start).
+	// CompressionLZMA stores 4-frame parallel LZMA1 + EXDiff + BCJ payloads decoded
+	// directly into RAM by tiny (~6-28 KiB) native loaders with zero disk writes (default; smallest size).
+	CompressionLZMA Compression = "lzma"
+	// CompressionZstd stores Zstd + EXDiff + BCJ payloads decoded directly into RAM
+	// by native SIMD loaders (fastest startup).
 	CompressionZstd Compression = "zstd"
 	// CompressionGzip stores portable gzip-compressed payloads (classic POSIX fallback).
 	CompressionGzip Compression = "gzip"
@@ -60,17 +63,23 @@ const (
 	CompressionNone Compression = "none"
 )
 
+func isNativeComp(c Compression) bool {
+	return c == CompressionZstd || c == CompressionLZMA
+}
+
 // ParseCompression validates a compression mode string.
 func ParseCompression(s string) (Compression, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "auto", "zstd", "zst":
+	case "", "auto", "lzma", "xz":
+		return CompressionLZMA, nil
+	case "zstd", "zst":
 		return CompressionZstd, nil
 	case "gzip", "gz":
 		return CompressionGzip, nil
 	case "none", "store", "off":
 		return CompressionNone, nil
 	default:
-		return "", fmt.Errorf("unsupported compression %q (want: zstd, gzip, or none)", s)
+		return "", fmt.Errorf("unsupported compression %q (want: lzma, zstd, gzip, or none)", s)
 	}
 }
 
@@ -289,7 +298,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 	// Note: stub length depends ONLY on target list, per-target compression mode, and loader presence
 	// (all offsets/sizes in the stub are fixed-width), so Pass 1 can run BEFORE compression and
 	// produce the immutable Windows PE section slice used as the zero-cost amd64 Zstd dictionary!
-	compressWinPE := winPayload != nil && comp == CompressionZstd && !opts.NoLoader && !opts.FastWindows &&
+	compressWinPE := winPayload != nil && isNativeComp(comp) && !opts.NoLoader && !opts.FastWindows &&
 		winPayload.Arch == "amd64" && len(winPayload.Data) > (256<<10)
 
 	prepared := make([]preparedUnixPayload, 0, len(unixPayloads)+1)
@@ -298,15 +307,21 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		sum := sha256.Sum256(winPayload.Data)
 		digestHasher.Write(sum[:])
 		if compressWinPE {
+			ext := ".zst"
+			role := "pe-zstd"
+			if comp == CompressionLZMA {
+				ext = ".lzma"
+				role = "pe-lzma"
+			}
 			prepared = append(prepared, preparedUnixPayload{
 				os:               winPayload.OS,
 				arch:             winPayload.Arch,
-				role:             "pe-zstd",
-				zipPath:          fmt.Sprintf(".gape/%s-%s.zst", winPayload.OS, winPayload.Arch),
+				role:             role,
+				zipPath:          fmt.Sprintf(".gape/%s-%s%s", winPayload.OS, winPayload.Arch, ext),
 				rawData:          winPayload.Data,
 				rawSHA256:        hex.EncodeToString(sum[:]),
 				uncompressedSize: int64(len(winPayload.Data)),
-				compression:      CompressionZstd,
+				compression:      comp,
 				hasLoader:        true,
 				dictBaseIdx:      dictBaseNone,
 			})
@@ -321,12 +336,12 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		rawHex := hex.EncodeToString(rawSum[:])
 		digestHasher.Write(rawSum[:])
 
-		spec, hasLdr := loaderForTarget(p.OS, p.Arch)
-		useLdr := hasLdr && !opts.NoLoader && (comp == CompressionZstd || comp == CompressionNone)
+		spec, hasLdr := loaderForTargetComp(p.OS, p.Arch, comp)
+		useLdr := hasLdr && !opts.NoLoader && (isNativeComp(comp) || comp == CompressionNone)
 
 		targetComp := comp
-		if targetComp == CompressionZstd && !useLdr {
-			// Targets without a native Zstd loader (e.g. OpenBSD/NetBSD/riscv64/386 or --no-loader)
+		if isNativeComp(targetComp) && !useLdr {
+			// Targets without a native loader (e.g. OpenBSD/NetBSD/riscv64/386 or --no-loader)
 			// automatically use portable gzip so they run out-of-the-box via POSIX /bin/sh.
 			targetComp = CompressionGzip
 		}
@@ -337,6 +352,8 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 			zipPath += ".gz"
 		case CompressionZstd:
 			zipPath += ".zst"
+		case CompressionLZMA:
+			zipPath += ".lzma"
 		}
 
 		item := preparedUnixPayload{
@@ -384,6 +401,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 		controlFlags:   controlFlags,
 		autoAssimilate: opts.AutoAssimilate,
 		preserveAssets: len(opts.ExtraAssets) > 0 && len(prepared) > 0 && (controlFlags || opts.AutoAssimilate),
+		loaderVersion:  loaderVersionForComp(comp),
 		entries:        makeStubEntries(prepared),
 	}
 	stubPass1, err := renderStub(stubSpec)
@@ -398,7 +416,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 	if winPayload != nil {
 		peSrc := winPayload.Data
 		if compressWinPE {
-			ldrPE, err := windowsAMD64LoaderPE()
+			ldrPE, err := windowsAMD64LoaderPE(comp)
 			if err != nil {
 				return nil, nil, fmt.Errorf("ape: load windows/amd64 self-extractor: %w", err)
 			}
@@ -512,17 +530,17 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Pick primary Zstd base target per arch, plus a cross-arch root (prefer windows/amd64
-	// or linux/amd64) and a Unix amd64 base (linux/amd64) so:
-	// - linux/amd64 diffs against windows/amd64
-	// - darwin/amd64 (and freebsd/amd64) can diff against linux/amd64 (Unix SysV twin!)
-	// - darwin/arm64 can diff against windows/amd64 (cross-ISA .rodata/.gopclntab!)
-	// - linux/arm64 diffs against darwin/arm64
+	// Pick primary base target per arch, same-OS amd64 sibling (so e.g. darwin/arm64
+	// can EXDiff against darwin/amd64 for shared Darwin OS + Mach-O metadata!),
+	// Unix amd64 base (linux/amd64), and cross-arch root (windows/amd64).
+	// Edges strictly follow amd64(windows -> linux -> darwin -> freebsd) -> arm64(darwin -> linux -> freebsd),
+	// guaranteeing acyclicity for every target subset.
 	archBaseIdx := map[string]int{}
+	osAmd64Idx := map[string]int{}
 	unixAmd64BaseIdx := -1
 	rootBaseIdx := -1
 	for i := range prepared {
-		if prepared[i].compression != CompressionZstd {
+		if !isNativeComp(prepared[i].compression) {
 			continue
 		}
 		arch := prepared[i].arch
@@ -530,9 +548,12 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
 			archBaseIdx[arch] = i
 		}
-		if arch == "amd64" && prepared[i].os != "windows" {
-			if unixAmd64BaseIdx < 0 || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[unixAmd64BaseIdx].os) {
-				unixAmd64BaseIdx = i
+		if arch == "amd64" {
+			osAmd64Idx[prepared[i].os] = i
+			if prepared[i].os != "windows" {
+				if unixAmd64BaseIdx < 0 || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[unixAmd64BaseIdx].os) {
+					unixAmd64BaseIdx = i
+				}
 			}
 		}
 		if rootBaseIdx < 0 || (prepared[i].os == "windows" && prepared[i].arch == "amd64") {
@@ -542,17 +563,17 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 
 	// Pre-apply bijective BCJ filters before dictionary selection:
 	// - arm64: BL/ADRP relative-to-absolute transform
-	// - amd64 (when not diffing against a raw uncompressed PE): chunked E8/E9 x86 BCJ
+	// - amd64 (when not diffing against a raw uncompressed PE): chunked E8/E9 + RIP-relative x86-64 BCJ
 	transformed := make([][]byte, len(prepared))
 	for i := range prepared {
-		if prepared[i].compression == CompressionZstd && len(prepared[i].rawData) >= 4096 {
+		if isNativeComp(prepared[i].compression) && len(prepared[i].rawData) >= 4096 {
 			switch prepared[i].arch {
 			case "arm64":
 				transformed[i] = bcjARM64Encode(prepared[i].rawData)
 				prepared[i].filter = FilterBCJARM64
 			case "amd64":
 				if len(peDict) == 0 {
-					transformed[i] = bcjX86EncodeChunked(prepared[i].rawData)
+					transformed[i] = bcjX86EncodeChunkedFor(prepared[i].rawData, prepared[i].compression)
 					prepared[i].filter = FilterBCJX86
 				} else {
 					transformed[i] = prepared[i].rawData
@@ -565,14 +586,14 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Precompute suffix arrays in parallel for any base dictionary referenced by >= 1 Zstd target.
+	// Precompute suffix arrays in parallel for any base dictionary referenced by >= 1 target.
 	// This enables suffix-array aligned executable delta compression (EXDiff) across OSes.
 	var peSuffixIdx *suffixIndex
 	archSuffixIdx := make(map[int]*suffixIndex)
 	needPEIdx := false
 	needArchIdx := make(map[int]bool)
 	for i := range prepared {
-		if prepared[i].compression != CompressionZstd {
+		if !isNativeComp(prepared[i].compression) {
 			continue
 		}
 		if len(peDict) > 0 {
@@ -588,9 +609,16 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 				needArchIdx[unixAmd64BaseIdx] = true
 			}
 		}
-		if len(peDict) == 0 && rootBaseIdx >= 0 && rootBaseIdx != i && archBaseIdx[prepared[i].arch] == i {
-			if len(transformed[rootBaseIdx]) > 0 && len(transformed[rootBaseIdx]) <= maxZstdDictBytes {
-				needArchIdx[rootBaseIdx] = true
+		if prepared[i].arch != "amd64" && archBaseIdx[prepared[i].arch] == i {
+			if osi, ok := osAmd64Idx[prepared[i].os]; ok && osi != i {
+				if len(transformed[osi]) > 0 && len(transformed[osi]) <= maxZstdDictBytes {
+					needArchIdx[osi] = true
+				}
+			}
+			if len(peDict) == 0 && rootBaseIdx >= 0 && rootBaseIdx != i {
+				if len(transformed[rootBaseIdx]) > 0 && len(transformed[rootBaseIdx]) <= maxZstdDictBytes {
+					needArchIdx[rootBaseIdx] = true
+				}
 			}
 		}
 	}
@@ -649,10 +677,17 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 					return
 				}
 				p.storedData = gz
-			case CompressionZstd:
-				plain, err := zstdBytes(src, nil)
+			case CompressionZstd, CompressionLZMA:
+				isLZMA := (p.compression == CompressionLZMA)
+				var plain []byte
+				var err error
+				if isLZMA {
+					plain, err = lzmaBytes(src)
+				} else {
+					plain, err = zstdBytes(src, nil)
+				}
 				if err != nil {
-					errs[idx] = fmt.Errorf("ape: zstd %s/%s: %w", p.os, p.arch, err)
+					errs[idx] = fmt.Errorf("ape: %s %s/%s: %w", p.compression, p.os, p.arch, err)
 					return
 				}
 
@@ -682,9 +717,14 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 				if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
 					addCand(bi)
 				}
+				if p.arch != "amd64" && len(cands) == 0 {
+					if osi, ok := osAmd64Idx[p.os]; ok && osi != idx {
+						addCand(osi)
+					}
+				}
 				if len(peDict) > 0 && (p.arch == winArch || len(cands) == 0) {
 					cands = append(cands, dictCand{dict: peDict, sidx: peSuffixIdx, baseIdx: dictBaseWindowsPE})
-				} else if len(peDict) == 0 && len(cands) == 0 && rootBaseIdx >= 0 && rootBaseIdx != idx {
+				} else if len(peDict) == 0 && p.arch != "amd64" && archBaseIdx[p.arch] == idx && rootBaseIdx >= 0 && rootBaseIdx != idx {
 					addCand(rootBaseIdx)
 				}
 
@@ -694,14 +734,23 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 				usedEXDiff := false
 
 				for _, c := range cands {
-					if delta, err := zstdBytes(src, c.dict); err == nil && len(delta) < len(best) {
-						best = delta
-						bestBaseIdx = c.baseIdx
-						bestDictLen = len(c.dict)
-						usedEXDiff = false
+					if !isLZMA {
+						if delta, err := zstdBytes(src, c.dict); err == nil && len(delta) < len(best) {
+							best = delta
+							bestBaseIdx = c.baseIdx
+							bestDictLen = len(c.dict)
+							usedEXDiff = false
+						}
 					}
 					if c.sidx != nil && len(src) >= 4096 {
-						if exd, err := exdiffCompress(c.sidx, src); err == nil && len(exd) < len(best) {
+						var exd []byte
+						var err error
+						if isLZMA {
+							exd, err = exdiffCompressLZMA(c.sidx, src)
+						} else {
+							exd, err = exdiffCompress(c.sidx, src)
+						}
+						if err == nil && len(exd) < len(best) {
 							best = exd
 							bestBaseIdx = c.baseIdx
 							bestDictLen = len(c.dict)
@@ -900,7 +949,7 @@ func decompressEntryWithCache(apeData []byte, entry ManifestEntry, allEntries []
 }
 
 func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []ManifestEntry, dictCache map[int64][]byte, applyBCJ bool, depth int) ([]byte, error) {
-	if depth > 4 {
+	if depth > 6 {
 		return nil, fmt.Errorf("entry %s/%s dictionary chain too deep", entry.OS, entry.Arch)
 	}
 	if entry.Offset < 0 || entry.CompressedSize < 0 || entry.Offset > int64(len(apeData))-entry.CompressedSize {
@@ -930,7 +979,8 @@ func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []Manife
 			return nil, fmt.Errorf("gzip payload exceeds declared uncompressed size %d", entry.UncompressedSize)
 		}
 		return out, nil
-	case CompressionZstd:
+	case CompressionZstd, CompressionLZMA:
+		isLZMA := (entry.Compression == CompressionLZMA)
 		var dict []byte
 		if entry.DictSize > 0 {
 			if entry.DictOffset < 0 || entry.DictOffset > int64(len(apeData))-entry.DictSize {
@@ -951,6 +1001,8 @@ func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []Manife
 					var err error
 					if found != nil {
 						dict, err = decompressEntryRec(apeData, *found, allEntries, dictCache, false, depth+1)
+					} else if isLZMA {
+						dict, err = decompressLZMA(dslice, entry.DictUncompressedSize)
 					} else {
 						dict, err = decompressZstd(dslice, nil, entry.DictUncompressedSize)
 					}
@@ -968,7 +1020,13 @@ func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []Manife
 		var out []byte
 		var err error
 		if filterHasEXDiff(entry.Filter) {
-			out, err = exdiffDecompress(slice, dict, entry.UncompressedSize)
+			if isLZMA {
+				out, err = exdiffDecompressLZMA(slice, dict, entry.UncompressedSize)
+			} else {
+				out, err = exdiffDecompress(slice, dict, entry.UncompressedSize)
+			}
+		} else if isLZMA {
+			out, err = decompressLZMA(slice, entry.UncompressedSize)
 		} else {
 			out, err = decompressZstd(slice, dict, entry.UncompressedSize)
 		}
@@ -980,7 +1038,7 @@ func decompressEntryRec(apeData []byte, entry ManifestEntry, allEntries []Manife
 			case FilterBCJARM64, FilterEXDiffBCJARM64:
 				bcjARM64Decode(out)
 			case FilterBCJX86, FilterEXDiffBCJX86:
-				bcjX86DecodeChunked(out)
+				bcjX86DecodeChunkedFor(out, entry.Compression)
 			}
 		}
 		return out, nil

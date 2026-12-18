@@ -30,8 +30,8 @@
 ## Why gape?
 
 * **100% Go & TinyGo compatible.** No custom libc, no CGO, and no external C toolchains — your existing `go` code and standard library *just work*.
-* **Smaller than Cosmopolitan.** Cross-OS same-arch Zstd dictionary deduplication shrinks a 4-target TinyGo APE down to _219 KiB_ (vs 817 KiB) and a 5-target Go APE to _2.40 MiB_.
-* **Zero-overhead & zero-disk-write startup.** Windows executes the PE32+ image directly at offset `0` with _0.00 ms_ overhead; macOS, Linux, and FreeBSD map payloads straight into memory with _0 bytes_ written to disk.
+* **Smaller than a single native binary.** Optimal-DP LZMA1 + suffix-array executable delta (`EXDiff`) + ARM64/x86-64 BCJ shrinks a 5-platform Go APE (`windows/amd64`, `linux/{amd64,arm64}`, `darwin/{amd64,arm64}`) to **smaller than a single standalone `darwin/arm64` binary** (~1.5 MiB for small CLIs, ~4.9 MiB vs 6.0 MiB for HTTP servers).
+* **Zero-disk-write in-memory execution.** All platforms (Windows, macOS, Linux, FreeBSD) decode and map payloads directly into RAM with _0 bytes_ written to disk; pass `--compress zstd` for fastest startup or `--fast-windows` for _0.00 ms_ uncompressed Windows PE startup.
 * **Built-in `/zip` virtual filesystem.** Every `.com` binary is also a valid PKZIP archive — bundle assets with `--asset` and read them from any OS via `gape/zipfs`.
 * **Drop-in CLI & 1-line Go API.** Swap `go build` for `gape build`, pack binaries from any compiler with `gape pack`, or embed `gape.Build(...)` in your own toolchain.
 
@@ -70,8 +70,9 @@ gape build --targets linux/amd64,darwin/arm64 -o app.com ./cmd/app
 # Bundle assets into the PKZIP overlay and attach custom manifest metadata:
 gape build --asset data/model.bin=./model.bin --metadata version=1.0.0 -o app.com .
 
-# Choose compression: zstd (default, cross-OS delta), gzip, or none (zero-copy mmap):
-gape build --compress none -o app-fast.com .
+# Choose compression: lzma (default, smallest), zstd (fastest startup), gzip, or none (zero-copy mmap):
+gape build --compress zstd -o app-fast.com .
+gape build --fast-windows -o app-win0ms.com .
 
 # Build tiny APEs with TinyGo:
 gape build --tinygo --targets darwin/arm64,darwin/amd64,linux/amd64,linux/arm64 -o app.com .
@@ -185,7 +186,7 @@ Default `gape build` includes `windows/amd64`, `darwin/{amd64,arm64}`, and `linu
 - `./app.com --gape-info` — Prints format version, host OS/Arch, and embedded targets.
 - `GAPE_PASSTHROUGH=1` (or build with `--no-control-flags`) — Forwards every argument verbatim without intercepting control flags.
 - `--no-loader` — Runs a native executable from the Unix cache. Use this mode for applications that restart themselves through the path returned by `os.Executable()`.
-- `--fast-windows` — Embeds the Windows PE uncompressed at offset 0 for 0.00ms native Windows startup instead of using the ~88 KiB self-extracting Zstd+BCJ-x86 PE64 loader (larger file, zero Windows decompression overhead).
+- `--fast-windows` — Embeds the Windows PE uncompressed at offset 0 for 0.00ms native Windows startup instead of using the ~8.5 KiB self-extracting LZMA (or ~88 KiB Zstd) PE64 loader (larger file, zero Windows decompression overhead).
 - `GAPE_CACHE_DIR` — Overrides the Unix loader/cache directory (defaults to `$XDG_CACHE_HOME/gape` or `$HOME/.cache/gape`).
 
 ## Packages

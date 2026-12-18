@@ -35,6 +35,11 @@
 #define GAPE_COMP_NONE 0
 #define GAPE_COMP_GZIP 1
 #define GAPE_COMP_ZSTD 2
+#define GAPE_COMP_LZMA 3
+
+#define GAPE_GLZM_MAGIC    0x4D5A4C47u
+#define GAPE_GLZM_HDR_SIZE 8
+#define GAPE_GLZM_ENT_SIZE 12
 
 #define GAPE_DICT_RAW          0
 #define GAPE_DICT_ZSTD         1
@@ -198,8 +203,72 @@ static inline int gape_x86_test_msbyte(uint8_t b) {
     return b == 0x00 || b == 0xFF;
 }
 
+static inline void gape_bcj_x86_rip_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = buf[i];
+        if (i + 7 <= len &&
+            (b0 == 0x48 || b0 == 0x4C || b0 == 0x44 || b0 == 0x41) &&
+            (buf[i + 1] == 0x8D || buf[i + 1] == 0x8B || buf[i + 1] == 0x89 ||
+             buf[i + 1] == 0x3B || buf[i + 1] == 0x39 || buf[i + 1] == 0x85 ||
+             buf[i + 1] == 0x03 || buf[i + 1] == 0x2B) &&
+            (buf[i + 2] & 0xC7) == 0x05) {
+            uint32_t v;
+            __builtin_memcpy(&v, buf + i + 3, 4);
+            v -= (uint32_t)(base_off + i + 7);
+            __builtin_memcpy(buf + i + 3, &v, 4);
+            i += 7;
+            continue;
+        }
+        if (i + 8 <= len &&
+            (b0 == 0xF2 || b0 == 0xF3 || b0 == 0x66 || b0 == 0x48 || b0 == 0x4C) &&
+            buf[i + 1] == 0x0F &&
+            (buf[i + 2] == 0x10 || buf[i + 2] == 0x11 || buf[i + 2] == 0x28 ||
+             buf[i + 2] == 0x2E || buf[i + 2] == 0x6F || buf[i + 2] == 0xB6 ||
+             buf[i + 2] == 0xB7) &&
+            (buf[i + 3] & 0xC7) == 0x05) {
+            uint32_t v;
+            __builtin_memcpy(&v, buf + i + 4, 4);
+            v -= (uint32_t)(base_off + i + 8);
+            __builtin_memcpy(buf + i + 4, &v, 4);
+            i += 8;
+            continue;
+        }
+        if (i + 7 <= len && (b0 == 0x83 || b0 == 0x80) && buf[i + 1] == 0x3D) {
+            uint32_t v;
+            __builtin_memcpy(&v, buf + i + 2, 4);
+            v -= (uint32_t)(base_off + i + 7);
+            __builtin_memcpy(buf + i + 2, &v, 4);
+            i += 7;
+            continue;
+        }
+        if (i + 7 <= len && b0 == 0x0F &&
+            (buf[i + 1] == 0x10 || buf[i + 1] == 0x28 || buf[i + 1] == 0xB6 || buf[i + 1] == 0xB7) &&
+            (buf[i + 2] & 0xC7) == 0x05) {
+            uint32_t v;
+            __builtin_memcpy(&v, buf + i + 3, 4);
+            v -= (uint32_t)(base_off + i + 7);
+            __builtin_memcpy(buf + i + 3, &v, 4);
+            i += 7;
+            continue;
+        }
+        if (i + 6 <= len &&
+            (((b0 == 0x8B || b0 == 0x89) && (buf[i + 1] & 0xC7) == 0x05) ||
+             (b0 == 0xFF && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25)))) {
+            uint32_t v;
+            __builtin_memcpy(&v, buf + i + 2, 4);
+            v -= (uint32_t)(base_off + i + 6);
+            __builtin_memcpy(buf + i + 2, &v, 4);
+            i += 6;
+            continue;
+        }
+        i++;
+    }
+}
+
 static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_off) {
     if (len < 5) return;
+    gape_bcj_x86_rip_decode_at(buf, len, base_off);
     static const uint8_t mask_to_bit[8] = {0, 1, 2, 2, 3, 3, 3, 3};
     static const uint8_t mask_to_allowed[8] = {1, 1, 1, 0, 1, 0, 0, 0};
     uint32_t prev_mask = 0;

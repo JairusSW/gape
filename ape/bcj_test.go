@@ -156,5 +156,56 @@ func TestBCJX86RoundTrip(t *testing.T) {
 		if !bytes.Equal(dec, orig) {
 			t.Fatalf("size %d: BCJ x86 round-trip mismatch", size)
 		}
+		encL := bcjX86EncodeChunkedFor(orig, CompressionLZMA)
+		decL := append([]byte(nil), encL...)
+		bcjX86DecodeChunkedFor(decL, CompressionLZMA)
+		if !bytes.Equal(decL, orig) {
+			t.Fatalf("size %d: BCJ x86 (LZMA chunks) round-trip mismatch", size)
+		}
+	}
+}
+
+func TestLZMAAndEXDiffLZMARoundTrip(t *testing.T) {
+	rng := rand.New(rand.NewSource(777))
+	oldBin := make([]byte, 256<<10)
+	for i := range oldBin {
+		oldBin[i] = byte(rng.Intn(256))
+	}
+	// Repeat structured patterns so optimal DP exercises lit+rep0, rep, and normal matches.
+	for i := 0; i+16 < len(oldBin); i += 64 {
+		copy(oldBin[i:i+16], []byte{0x48, 0x8D, 0x05, 0x10, 0x20, 0x00, 0x00, 0xE8, 0x01, 0x02, 0x00, 0x00, 0x83, 0x3D, 0x04, 0x00})
+	}
+
+	comp, err := lzmaBytes(oldBin)
+	if err != nil {
+		t.Fatalf("lzmaBytes: %v", err)
+	}
+	dec, err := decompressLZMA(comp, int64(len(oldBin)))
+	if err != nil {
+		t.Fatalf("decompressLZMA: %v", err)
+	}
+	if !bytes.Equal(dec, oldBin) {
+		t.Fatalf("LZMA round-trip mismatch")
+	}
+
+	newBin := make([]byte, len(oldBin))
+	copy(newBin[0x400:], oldBin[:len(oldBin)-0x400])
+	for i := 0x400; i+4 < len(newBin); i += 64 {
+		newBin[i] += 0x08
+	}
+	idx := newSuffixIndex(oldBin)
+	exComp, err := exdiffCompressLZMA(idx, newBin)
+	if err != nil {
+		t.Fatalf("exdiffCompressLZMA: %v", err)
+	}
+	if len(exComp) >= len(newBin)/4 {
+		t.Fatalf("expected strong EXDiff+LZMA compression, got %d / %d", len(exComp), len(newBin))
+	}
+	exDec, err := exdiffDecompressLZMA(exComp, oldBin, int64(len(newBin)))
+	if err != nil {
+		t.Fatalf("exdiffDecompressLZMA: %v", err)
+	}
+	if !bytes.Equal(exDec, newBin) {
+		t.Fatalf("EXDiff+LZMA round-trip mismatch")
 	}
 }

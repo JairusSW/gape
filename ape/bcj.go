@@ -28,6 +28,24 @@ func zstdParallelChunkSize(n int) int {
 	return ((n+parallelFrames-1)/parallelFrames + 4095) &^ 4095
 }
 
+// parallelChunkSize returns the chunk stride for a given compression algorithm.
+// LZMA uses adaptive frame counts (1 frame < 2 MiB, 2 frames < 4 MiB, 4 frames >= 4 MiB)
+// so smaller binaries keep full cross-section LZMA dictionary sharing (~20 KiB smaller),
+// while larger binaries still decode in parallel across 2–4 CPU cores.
+func parallelChunkSize(n int, comp Compression) int {
+	if comp == CompressionLZMA {
+		switch {
+		case n < (2 << 20):
+			return n
+		case n < (4 << 20):
+			return ((n+1)/2 + 4095) &^ 4095
+		default:
+			return ((n+3)/4 + 4095) &^ 4095
+		}
+	}
+	return zstdParallelChunkSize(n)
+}
+
 func x86TestMSByte(b byte) bool {
 	return b == 0x00 || b == 0xFF
 }
@@ -97,38 +115,132 @@ func bcjX86TransformAt(buf []byte, baseOff int, encode bool) {
 	}
 }
 
-// bcjX86EncodeChunked applies bcjX86TransformAt independently to each parallel Zstd frame chunk
+// bcjX86RIPTransformAt applies a 100% bijective in-place RIP-relative disp32 transform
+// for common x86-64 instructions (LEA/MOV/CMP/TEST/SSE/MOVZX/CALL/JMP [RIP+disp32])
+// so identical .rodata/global references across functions share identical bytes.
+func bcjX86RIPTransformAt(buf []byte, baseOff int, encode bool) {
+	n := len(buf)
+	for i := 0; i < n; {
+		b0 := buf[i]
+		// 1. REX (48|4C|44|41) + opcode + ModRM(mod=0, rm=5) + disp32 (7 bytes)
+		if i+7 <= n && (b0 == 0x48 || b0 == 0x4C || b0 == 0x44 || b0 == 0x41) &&
+			(buf[i+1] == 0x8D || buf[i+1] == 0x8B || buf[i+1] == 0x89 ||
+				buf[i+1] == 0x3B || buf[i+1] == 0x39 || buf[i+1] == 0x85 ||
+				buf[i+1] == 0x03 || buf[i+1] == 0x2B) &&
+			(buf[i+2]&0xC7) == 0x05 {
+			v := binary.LittleEndian.Uint32(buf[i+3 : i+7])
+			if encode {
+				v += uint32(baseOff + i + 7)
+			} else {
+				v -= uint32(baseOff + i + 7)
+			}
+			binary.LittleEndian.PutUint32(buf[i+3:i+7], v)
+			i += 7
+			continue
+		}
+		// 2. Prefix (F2|F3|66|48|4C) + 0F + opcode + ModRM(mod=0, rm=5) + disp32 (8 bytes)
+		if i+8 <= n && (b0 == 0xF2 || b0 == 0xF3 || b0 == 0x66 || b0 == 0x48 || b0 == 0x4C) &&
+			buf[i+1] == 0x0F &&
+			(buf[i+2] == 0x10 || buf[i+2] == 0x11 || buf[i+2] == 0x28 || buf[i+2] == 0x2E ||
+				buf[i+2] == 0x6F || buf[i+2] == 0xB6 || buf[i+2] == 0xB7) &&
+			(buf[i+3]&0xC7) == 0x05 {
+			v := binary.LittleEndian.Uint32(buf[i+4 : i+8])
+			if encode {
+				v += uint32(baseOff + i + 8)
+			} else {
+				v -= uint32(baseOff + i + 8)
+			}
+			binary.LittleEndian.PutUint32(buf[i+4:i+8], v)
+			i += 8
+			continue
+		}
+		// 3. (83|80) 3D disp32 imm8 (CMP [RIP+disp32], imm8 — e.g. Go writeBarrier check) (7 bytes)
+		if i+7 <= n && (b0 == 0x83 || b0 == 0x80) && buf[i+1] == 0x3D {
+			v := binary.LittleEndian.Uint32(buf[i+2 : i+6])
+			if encode {
+				v += uint32(baseOff + i + 7)
+			} else {
+				v -= uint32(baseOff + i + 7)
+			}
+			binary.LittleEndian.PutUint32(buf[i+2:i+6], v)
+			i += 7
+			continue
+		}
+		// 4. 0F + (10|28|B6|B7) + ModRM(mod=0, rm=5) + disp32 (7 bytes)
+		if i+7 <= n && b0 == 0x0F &&
+			(buf[i+1] == 0x10 || buf[i+1] == 0x28 || buf[i+1] == 0xB6 || buf[i+1] == 0xB7) &&
+			(buf[i+2]&0xC7) == 0x05 {
+			v := binary.LittleEndian.Uint32(buf[i+3 : i+7])
+			if encode {
+				v += uint32(baseOff + i + 7)
+			} else {
+				v -= uint32(baseOff + i + 7)
+			}
+			binary.LittleEndian.PutUint32(buf[i+3:i+7], v)
+			i += 7
+			continue
+		}
+		// 5. (8B|89) + ModRM(mod=0, rm=5) + disp32 or FF (15|25) + disp32 (6 bytes)
+		if i+6 <= n && (((b0 == 0x8B || b0 == 0x89) && (buf[i+1]&0xC7) == 0x05) ||
+			(b0 == 0xFF && (buf[i+1] == 0x15 || buf[i+1] == 0x25))) {
+			v := binary.LittleEndian.Uint32(buf[i+2 : i+6])
+			if encode {
+				v += uint32(baseOff + i + 6)
+			} else {
+				v -= uint32(baseOff + i + 6)
+			}
+			binary.LittleEndian.PutUint32(buf[i+2:i+6], v)
+			i += 6
+			continue
+		}
+		i++
+	}
+}
+
+// bcjX86EncodeChunkedFor applies E8/E9 + RIP-relative BCJ independently to each frame chunk
 // so multi-threaded native loaders can decode BCJ in parallel without cross-frame dependencies.
-func bcjX86EncodeChunked(src []byte) []byte {
+func bcjX86EncodeChunkedFor(src []byte, comp Compression) []byte {
 	out := make([]byte, len(src))
 	copy(out, src)
 	if len(out) == 0 {
 		return out
 	}
-	chunk := zstdParallelChunkSize(len(out))
+	chunk := parallelChunkSize(len(out), comp)
 	for off := 0; off < len(out); off += chunk {
 		end := off + chunk
 		if end > len(out) {
 			end = len(out)
 		}
 		bcjX86TransformAt(out[off:end], off, true)
+		bcjX86RIPTransformAt(out[off:end], off, true)
 	}
 	return out
 }
 
-// bcjX86DecodeChunked reverses bcjX86EncodeChunked in-place.
-func bcjX86DecodeChunked(buf []byte) {
+// bcjX86DecodeChunkedFor reverses bcjX86EncodeChunkedFor in-place.
+func bcjX86DecodeChunkedFor(buf []byte, comp Compression) {
 	if len(buf) == 0 {
 		return
 	}
-	chunk := zstdParallelChunkSize(len(buf))
+	chunk := parallelChunkSize(len(buf), comp)
 	for off := 0; off < len(buf); off += chunk {
 		end := off + chunk
 		if end > len(buf) {
 			end = len(buf)
 		}
+		bcjX86RIPTransformAt(buf[off:end], off, false)
 		bcjX86TransformAt(buf[off:end], off, false)
 	}
+}
+
+// bcjX86EncodeChunked applies chunked x86-64 BCJ using Zstd chunk boundaries.
+func bcjX86EncodeChunked(src []byte) []byte {
+	return bcjX86EncodeChunkedFor(src, CompressionZstd)
+}
+
+// bcjX86DecodeChunked reverses bcjX86EncodeChunked in-place.
+func bcjX86DecodeChunked(buf []byte) {
+	bcjX86DecodeChunkedFor(buf, CompressionZstd)
 }
 
 func filterHasBCJ(f string) bool {

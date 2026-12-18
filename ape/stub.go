@@ -46,6 +46,7 @@ type stubConfig struct {
 	controlFlags   bool
 	autoAssimilate bool
 	preserveAssets bool
+	loaderVersion  string
 	assetOffset    int64
 	assetLength    int64
 	entries        []stubEntry
@@ -97,6 +98,8 @@ func compCode(c Compression) int {
 		return 1
 	case CompressionZstd:
 		return 2
+	case CompressionLZMA:
+		return 3
 	default:
 		return 1
 	}
@@ -292,8 +295,12 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	for _, e := range cfg.entries {
 		allUseLoader = allUseLoader && e.hasLoader
 	}
+	ldrVer := cfg.loaderVersion
+	if ldrVer == "" {
+		ldrVer = LoaderVersion
+	}
 	if allUseLoader {
-		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
+		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", ldrVer)
 		guard := ""
 		if cfg.autoAssimilate {
 			guard = `&&{ [ "${GAPE_NO_ASSIMILATE:-}" ]||[ ! -w "$s" ];}`
@@ -305,12 +312,12 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 	}
 
-	// Fast 4 KiB block-aligned slice reader _d <off> <len> -> stdout.
+	// Fast block-aligned slice reader _d <off> <len> -> stdout (4096B blocks for payloads, 512B for loaders).
 	source := "$s"
 	if cfg.autoAssimilate {
 		source = "$S"
 	}
-	fmt.Fprintf(&b, "_d(){ q=$(($2/4096));r=$(($2%%4096));[ $q = 0 ]||dd if=\"%s\" bs=4096 skip=$(($1/4096)) count=$q||return;[ $r = 0 ]||dd if=\"%s\" bs=1 skip=$(($1+q*4096)) count=$r;} 2>/dev/null\n", source, source)
+	fmt.Fprintf(&b, "_d(){ b=4096;[ $(($1%%4096)) = 0 ]||b=512;q=$(($2/b));r=$(($2%%b));[ $q = 0 ]||dd if=\"%s\" bs=$b skip=$(($1/b)) count=$q||return;[ $r = 0 ]||dd if=\"%s\" bs=1 skip=$(($1+q*b)) count=$r;} 2>/dev/null\n", source, source)
 	if cfg.autoAssimilate {
 		// A private hard link pins the source inode while another launch may replace
 		// the public path. Only create it for invocations that will assimilate.
@@ -344,16 +351,16 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 		if e.os == "darwin" && e.arch == "amd64" {
 			hasDarwinAMD64 = true
-			darwinAMD64Zstd = (e.compression == CompressionZstd && e.hasLoader)
+			darwinAMD64Zstd = (isNativeComp(e.compression) && e.hasLoader)
 		}
 		if e.os == "darwin" && e.arch == "arm64" {
 			hasDarwinARM64 = true
-			darwinARM64Zstd = (e.compression == CompressionZstd && e.hasLoader)
+			darwinARM64Zstd = (isNativeComp(e.compression) && e.hasLoader)
 		}
 		if e.hasLoader {
 			hasAnyLoader = true
 		}
-		if !(e.compression == CompressionZstd && e.hasLoader) {
+		if !(isNativeComp(e.compression) && e.hasLoader) {
 			hasNonZstd = true
 		}
 	}
@@ -383,7 +390,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		}
 
 		pat := unamePattern(e.os, e.arch, e.os == "darwin" && e.arch == "amd64" && hasDarwinAMD64 && !hasDarwinARM64)
-		if e.compression == CompressionZstd && e.hasLoader {
+		if isNativeComp(e.compression) && e.hasLoader {
 			lOffStr, err := formatFixedDecimalW(e.loaderOffset, decimalFieldWidth)
 			if err != nil {
 				return nil, err
@@ -433,7 +440,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	// Ensure writable cache dir lazily.
 	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
 	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-$(id -u 2>/dev/null||echo 0);_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
-	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", LoaderVersion)
+	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", ldrVer)
 
 	// Bootstrap the gzip-compressed shared native fast-loader once per host.
 	if hasAnyLoader {

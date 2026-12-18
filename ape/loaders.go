@@ -20,8 +20,18 @@ import (
 )
 
 // LoaderVersion identifies the on-disk cache filename (.gape-ldr-<version>)
-// shared across all gape executables on a host.
-const LoaderVersion = "6"
+// shared across all default (LZMA / uncompressed) gape executables on a host.
+const LoaderVersion = "7l"
+
+// ZstdLoaderVersion identifies the on-disk cache filename for --compress=zstd executables.
+const ZstdLoaderVersion = "7z"
+
+func loaderVersionForComp(comp Compression) string {
+	if comp == CompressionZstd {
+		return ZstdLoaderVersion
+	}
+	return LoaderVersion
+}
 
 // Embedded native fast-loaders (gzip-compressed to minimize APE overhead;
 // decompressed once per host into ~/.cache/gape/.gape-ldr-<ver>).
@@ -44,25 +54,55 @@ var freebsdARM64LoaderGZ []byte
 //go:embed loaders/windows_amd64.bin.gz
 var windowsAMD64LoaderGZ []byte
 
+//go:embed loaders/darwin_universal_lzma.bin.gz
+var darwinUniversalLZMALoaderGZ []byte
+
+//go:embed loaders/linux_amd64_lzma.bin.gz
+var linuxAMD64LZMALoaderGZ []byte
+
+//go:embed loaders/linux_arm64_lzma.bin.gz
+var linuxARM64LZMALoaderGZ []byte
+
+//go:embed loaders/freebsd_amd64_lzma.bin.gz
+var freebsdAMD64LZMALoaderGZ []byte
+
+//go:embed loaders/freebsd_arm64_lzma.bin.gz
+var freebsdARM64LZMALoaderGZ []byte
+
+//go:embed loaders/windows_amd64_lzma.bin.gz
+var windowsAMD64LZMALoaderGZ []byte
+
 var (
-	winLoaderOnce sync.Once
-	winLoaderPE   []byte
-	winLoaderErr  error
+	winLoaderOnce     sync.Once
+	winLoaderPE       []byte
+	winLoaderErr      error
+	winLZMALoaderOnce sync.Once
+	winLZMALoaderPE   []byte
+	winLZMALoaderErr  error
 )
 
+func gunzipBytes(gz []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	return io.ReadAll(gr)
+}
+
 // windowsAMD64LoaderPE returns the decompressed freestanding Windows PE64
-// self-extracting in-memory loader embedded at offset 0 of Zstd-compressed APEs.
-func windowsAMD64LoaderPE() ([]byte, error) {
-	winLoaderOnce.Do(func() {
-		gr, err := gzip.NewReader(bytes.NewReader(windowsAMD64LoaderGZ))
-		if err != nil {
-			winLoaderErr = err
-			return
-		}
-		defer gr.Close()
-		winLoaderPE, winLoaderErr = io.ReadAll(gr)
+// self-extracting in-memory loader embedded at offset 0 of compressed APEs.
+func windowsAMD64LoaderPE(comp Compression) ([]byte, error) {
+	if comp == CompressionZstd {
+		winLoaderOnce.Do(func() {
+			winLoaderPE, winLoaderErr = gunzipBytes(windowsAMD64LoaderGZ)
+		})
+		return winLoaderPE, winLoaderErr
+	}
+	winLZMALoaderOnce.Do(func() {
+		winLZMALoaderPE, winLZMALoaderErr = gunzipBytes(windowsAMD64LZMALoaderGZ)
 	})
-	return winLoaderPE, winLoaderErr
+	return winLZMALoaderPE, winLZMALoaderErr
 }
 
 type embeddedLoaderSpec struct {
@@ -70,28 +110,48 @@ type embeddedLoaderSpec struct {
 	dataGZ  []byte
 }
 
-func loaderForTarget(osName, arch string) (embeddedLoaderSpec, bool) {
+func loaderForTargetComp(osName, arch string, comp Compression) (embeddedLoaderSpec, bool) {
+	useZstd := (comp == CompressionZstd)
 	switch osName {
 	case "darwin":
 		if arch == "arm64" || arch == "amd64" {
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-darwin.gz", dataGZ: darwinUniversalLoaderGZ}, true
+			if useZstd {
+				return embeddedLoaderSpec{zipPath: ".gape/ldr-darwin.gz", dataGZ: darwinUniversalLoaderGZ}, true
+			}
+			return embeddedLoaderSpec{zipPath: ".gape/ldr-darwin.gz", dataGZ: darwinUniversalLZMALoaderGZ}, true
 		}
 	case "linux":
 		switch arch {
 		case "amd64":
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LoaderGZ}, true
+			if useZstd {
+				return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LoaderGZ}, true
+			}
+			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LZMALoaderGZ}, true
 		case "arm64":
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-arm64.gz", dataGZ: linuxARM64LoaderGZ}, true
+			if useZstd {
+				return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-arm64.gz", dataGZ: linuxARM64LoaderGZ}, true
+			}
+			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-arm64.gz", dataGZ: linuxARM64LZMALoaderGZ}, true
 		}
 	case "freebsd":
 		switch arch {
 		case "amd64":
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LoaderGZ}, true
+			if useZstd {
+				return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LoaderGZ}, true
+			}
+			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LZMALoaderGZ}, true
 		case "arm64":
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LoaderGZ}, true
+			if useZstd {
+				return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LoaderGZ}, true
+			}
+			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LZMALoaderGZ}, true
 		}
 	}
 	return embeddedLoaderSpec{}, false
+}
+
+func loaderForTarget(osName, arch string) (embeddedLoaderSpec, bool) {
+	return loaderForTargetComp(osName, arch, CompressionLZMA)
 }
 
 func hasNativeLoader(osName, arch string) bool {

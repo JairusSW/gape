@@ -22,6 +22,11 @@
 #define GAPE_FREESTANDING_MEM
 #include "gape_hdr.h"
 
+#ifdef GAPE_USE_LZMA
+#define GAPE_ACTIVE_COMP GAPE_COMP_LZMA
+#include "third_party/lzmadec.h"
+#else
+#define GAPE_ACTIVE_COMP GAPE_COMP_ZSTD
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_NO_UNUSED_FUNCTIONS 1
 #define ZSTD_LEGACY_SUPPORT 0
@@ -29,6 +34,7 @@
 #define ZSTD_DISABLE_ASM 1
 #define NDEBUG 1
 #include "third_party/zstddeclib.c"
+#endif
 
 #define O_RDONLY       0x0000
 #define O_WRONLY       0x0001
@@ -258,6 +264,69 @@ static int overlaps_loader(uint64_t start, uint64_t end, uint64_t pc, uint64_t s
     return 0;
 }
 
+#ifdef GAPE_USE_LZMA
+static struct gape_lzma_state g_lzma_st __attribute__((aligned(64)));
+
+static int decompress_zstd_buf_fb(
+    void *dctx_unused, uint8_t *out, size_t out_len,
+    const uint8_t *src, size_t src_len,
+    const uint8_t *dict, size_t dict_len,
+    int bcj_arm64, int exdiff
+) {
+    (void)dctx_unused;
+    if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
+    uint32_t nf = gape_rd32_le(src + 4);
+    if (nf == 0 || nf > 8) return -1;
+    size_t sp = GAPE_GLZM_HDR_SIZE + (size_t)nf * GAPE_GLZM_ENT_SIZE;
+    if (sp > src_len) return -1;
+    size_t total_rl = 0;
+    size_t cur_sp = sp;
+    for (uint32_t i = 0; i < nf; i++) {
+        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
+        size_t cl = gape_rd32_le(ent + 0);
+        size_t rl = gape_rd32_le(ent + 4);
+        if (cl < 5 || cl > src_len - cur_sp) return -1;
+        cur_sp += cl;
+        total_rl += rl;
+    }
+    if (cur_sp != src_len) return -1;
+
+    if (exdiff) {
+        if (total_rl == 0) return -1;
+        long exbuf = sys6(SYS_mmap, 0, (long)total_rl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (!mmap_ok(exbuf)) return -1;
+        size_t dp = 0;
+        for (uint32_t i = 0; i < nf; i++) {
+            const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
+            size_t cl = gape_rd32_le(ent + 0);
+            size_t rl = gape_rd32_le(ent + 4);
+            uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+            if (gape_lzma1_decode(&g_lzma_st, (uint8_t *)(uintptr_t)exbuf + dp, rl, src + sp, cl, pr) != 0) {
+                sys2(SYS_munmap, exbuf, (long)total_rl);
+                return -1;
+            }
+            sp += cl;
+            dp += rl;
+        }
+        int rc = gape_exdiff_apply_stream(out, out_len, dict, dict_len, (const uint8_t *)(uintptr_t)exbuf, total_rl, bcj_arm64);
+        sys2(SYS_munmap, exbuf, (long)total_rl);
+        return rc;
+    }
+    if (total_rl != out_len) return -1;
+    size_t dp = 0;
+    for (uint32_t i = 0; i < nf; i++) {
+        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
+        size_t cl = gape_rd32_le(ent + 0);
+        size_t rl = gape_rd32_le(ent + 4);
+        uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+        if (gape_lzma1_decode(&g_lzma_st, out + dp, rl, src + sp, cl, pr) != 0) return -1;
+        if (bcj_arm64) gape_bcj_decode_at(out + dp, rl, dp);
+        sp += cl;
+        dp += rl;
+    }
+    return 0;
+}
+#else
 static uint8_t g_dctx_buf[262144] __attribute__((aligned(64)));
 
 static int decompress_zstd_buf_fb(
@@ -304,13 +373,14 @@ static int decompress_zstd_buf_fb(
     }
     return 0;
 }
+#endif
 
 static uint8_t *decompress_zstd_rec_fb(
-    ZSTD_DCtx *dctx, const uint8_t *fbytes, uint64_t file_size,
+    void *dctx, const uint8_t *fbytes, uint64_t file_size,
     const struct gape_entry *e, const char *hdr, size_t hdr_len,
     int apply_bcj, int depth
 ) {
-    if (depth > 4) return 0;
+    if (depth > 6) return 0;
     if (e->raw == 0 || e->len == 0 || e->off > file_size || e->len > file_size - e->off) return 0;
     if (e->dlen > 0 && (e->doff > file_size || e->dlen > file_size - e->doff)) return 0;
 
@@ -367,12 +437,15 @@ static uint8_t *decompress_zstd_rec_fb(
 static uint8_t *decompress_zstd(long sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len) {
     long fmap = sys6(SYS_mmap, 0, (long)file_size, PROT_READ, MAP_PRIVATE, sfd, 0);
     if (!mmap_ok(fmap)) return 0;
-    ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
+    void *dctx = 0;
+#ifndef GAPE_USE_LZMA
+    dctx = ZSTD_initStaticDCtx(g_dctx_buf, sizeof(g_dctx_buf));
     if (!dctx) {
         sys2(SYS_munmap, fmap, (long)file_size);
         return 0;
     }
-    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
+    ZSTD_DCtx_setParameter((ZSTD_DCtx *)dctx, ZSTD_d_windowLogMax, 28);
+#endif
     uint8_t *out = decompress_zstd_rec_fb(dctx, (const uint8_t *)(uintptr_t)fmap, file_size, e, hdr, hdr_len, 1, 0);
     sys2(SYS_munmap, fmap, (long)file_size);
     return out;
@@ -547,7 +620,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
         if (fsz <= 0) sys1(SYS_exit, 125);
 
         uint8_t *decomp = 0;
-        if (e.comp == GAPE_COMP_ZSTD) {
+        if (e.comp == GAPE_ACTIVE_COMP) {
             decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);
             if (!decomp) sys1(SYS_exit, 125);
         } else if (e.comp != GAPE_COMP_NONE) {
@@ -614,7 +687,7 @@ static __attribute__((used, noinline)) void loader_main(long *sp) {
 
     if (e.comp == GAPE_COMP_NONE) {
         try_exec_elf_in_memory(sfd, e.off, 0, e.len, sp, arg_shift, self_path, orig_argv0);
-    } else if (e.comp == GAPE_COMP_ZSTD) {
+    } else if (e.comp == GAPE_ACTIVE_COMP) {
         long fsz = sys3(SYS_lseek, sfd, 0, SEEK_END);
         if (fsz <= 0) sys1(SYS_exit, 125);
         uint8_t *decomp = decompress_zstd(sfd, (uint64_t)fsz, &e, hdr, (size_t)n);

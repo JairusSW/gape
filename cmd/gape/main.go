@@ -99,7 +99,7 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   --bios-code <file>                Custom 16-bit x86 real-mode BIOS boot payload (implies --bios)
   --bios-message <text>             Custom message printed by the built-in BIOS boot stub (implies --bios)
   --tinygo                          Use TinyGo instead of standard Go
-  --compress <mode>                 Payload compression: zstd (default, with cross-OS delta), gzip, or none
+  --compress <mode>                 Payload compression: lzma (default, smallest), zstd (fastest startup), gzip, or none
   --asset <[zip=]file>              Bundle an extra file into the PKZIP overlay (repeatable; readable via zipfs)
   --metadata <k=v>                  Attach metadata key=value to .gape/manifest.json (repeatable)
   --no-loader                       Do not embed native fast-loader (uses portable POSIX shell extraction)

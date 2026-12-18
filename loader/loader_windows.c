@@ -28,6 +28,11 @@
 #define GAPE_FREESTANDING_MEM
 #include "gape_hdr.h"
 
+#ifdef GAPE_USE_LZMA
+#define GAPE_ACTIVE_COMP GAPE_COMP_LZMA
+#include "third_party/lzmadec.h"
+#else
+#define GAPE_ACTIVE_COMP GAPE_COMP_ZSTD
 #define _byteswap_ulong(x)  __builtin_bswap32((uint32_t)(x))
 #define _byteswap_uint64(x) __builtin_bswap64((uint64_t)(x))
 
@@ -38,6 +43,7 @@
 #define ZSTD_DISABLE_ASM 1
 #define NDEBUG 1
 #include "third_party/zstddeclib.c"
+#endif
 
 #define TARGET_KEY "#z:wx "
 
@@ -221,7 +227,11 @@ static int init_win_api(struct win_api *api) {
 }
 
 #define MAX_ZSTD_THREADS 4
+#ifdef GAPE_USE_LZMA
+static struct gape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
+#else
 static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
+#endif
 
 struct zstd_frame_job {
     const uint8_t *src;
@@ -230,13 +240,24 @@ struct zstd_frame_job {
     size_t         dst_len;
     size_t         dst_off;
     int            bcj_x86;
+#ifdef GAPE_USE_LZMA
+    struct gape_lzma_state *lzma_st;
+    uint8_t        lzma_prop;
+#else
     uint8_t       *dctx_buf;
     size_t         dctx_buf_sz;
+#endif
     int            ok;
 };
 
 static DWORD zstd_frame_worker(LPVOID arg) {
     struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
+#ifdef GAPE_USE_LZMA
+    if (gape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
+        j->ok = 0;
+        return 1;
+    }
+#else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(j->dctx_buf, j->dctx_buf_sz);
     if (!dctx) {
         j->ok = 0;
@@ -248,6 +269,7 @@ static DWORD zstd_frame_worker(LPVOID arg) {
         j->ok = 0;
         return 1;
     }
+#endif
     if (j->bcj_x86) {
         gape_bcj_x86_decode_at(j->dst, j->dst_len, j->dst_off);
     }
@@ -265,6 +287,34 @@ static int decompress_zstd_win(
     int nframes = 0;
     size_t sp = 0, dp = 0;
 
+#ifdef GAPE_USE_LZMA
+    if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
+    uint32_t nf = gape_rd32_le(src + 4);
+    if (nf == 0 || nf > MAX_ZSTD_THREADS) return -1;
+    size_t data_off = GAPE_GLZM_HDR_SIZE + (size_t)nf * GAPE_GLZM_ENT_SIZE;
+    if (data_off > src_len) return -1;
+    sp = data_off;
+    for (uint32_t i = 0; i < nf; i++) {
+        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
+        size_t cl = gape_rd32_le(ent + 0);
+        size_t rl = gape_rd32_le(ent + 4);
+        uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+        if (cl < 5 || cl > src_len - sp || rl > out_len - dp) return -1;
+        jobs[i].src = src + sp;
+        jobs[i].src_len = cl;
+        jobs[i].dst = out + dp;
+        jobs[i].dst_len = rl;
+        jobs[i].dst_off = dp;
+        jobs[i].bcj_x86 = bcj_x86;
+        jobs[i].lzma_st = &g_lzma_state[i];
+        jobs[i].lzma_prop = pr;
+        jobs[i].ok = 0;
+        sp += cl;
+        dp += rl;
+    }
+    nframes = (int)nf;
+    if (sp != src_len || dp != out_len) return -1;
+#else
     while (sp < src_len && nframes < MAX_ZSTD_THREADS) {
         size_t fcs = ZSTD_findFrameCompressedSize(src + sp, src_len - sp);
         if (ZSTD_isError(fcs) || fcs == 0 || fcs > src_len - sp) {
@@ -289,8 +339,16 @@ static int decompress_zstd_win(
         dp += (size_t)dcs;
         nframes++;
     }
+#endif
 
-    if (nframes >= 2 && sp == src_len && dp == out_len && api->CreateThread && api->WaitForMultipleObjects) {
+    if (nframes >= 1 && sp == src_len && dp == out_len) {
+        if (nframes == 1 || !api->CreateThread || !api->WaitForMultipleObjects) {
+            for (int i = 0; i < nframes; i++) {
+                zstd_frame_worker(&jobs[i]);
+                if (!jobs[i].ok) return -1;
+            }
+            return 0;
+        }
         HANDLE threads[MAX_ZSTD_THREADS];
         DWORD nthreads = 0;
         for (int i = 1; i < nframes; i++) {
@@ -314,6 +372,9 @@ static int decompress_zstd_win(
         return 0;
     }
 
+#ifdef GAPE_USE_LZMA
+    return -1;
+#else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
     if (!dctx) return -1;
     ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 28);
@@ -323,6 +384,7 @@ static int decompress_zstd_win(
         gape_bcj_x86_decode_at(out, out_len, 0);
     }
     return 0;
+#endif
 }
 
 static DWORD section_prot(uint32_t ch) {
@@ -539,7 +601,7 @@ void gape_win_entry(void) {
     size_t hdr_len = (size_t)(fsz < 4096 ? fsz : 4096);
     struct gape_entry e;
     if (gape_parse_entry_key((const char *)view, hdr_len, TARGET_KEY, &e) != 0 ||
-        e.comp != GAPE_COMP_ZSTD || e.raw == 0 || e.len == 0 ||
+        e.comp != GAPE_ACTIVE_COMP || e.raw == 0 || e.len == 0 ||
         e.off > (uint64_t)fsz || e.len > (uint64_t)fsz - e.off) {
         api.UnmapViewOfFile(view);
         api.CloseHandle(hmap);
