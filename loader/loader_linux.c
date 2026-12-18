@@ -69,7 +69,7 @@
 #define CLONE_THREAD         0x00010000
 #define CLONE_CHILD_CLEARTID 0x00200000
 #define CLONE_CHILD_SETTID   0x01000000
-#define FUTEX_WAIT_PRIVATE   128
+#define FUTEX_WAIT           0
 
 #define ET_EXEC        2
 #define PT_LOAD        1
@@ -500,7 +500,7 @@ static int decompress_zstd_buf(
             if (spawned[i]) {
                 int v;
                 while ((v = __atomic_load_n(&ctids[i], __ATOMIC_ACQUIRE)) != 0) {
-                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT_PRIVATE, v, 0);
+                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT, v, 0);
                 }
             }
             if (!jobs[i].ok) all_ok = 0;
@@ -533,7 +533,7 @@ static int decompress_zstd_buf(
             if (spawned[i]) {
                 int v;
                 while ((v = __atomic_load_n(&ctids[i], __ATOMIC_ACQUIRE)) != 0) {
-                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT_PRIVATE, v, 0);
+                    sys4(SYS_futex, (long)(uintptr_t)&ctids[i], FUTEX_WAIT, v, 0);
                 }
             }
             if (!jobs[i].ok) all_ok = 0;
