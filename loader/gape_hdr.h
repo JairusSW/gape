@@ -212,18 +212,20 @@ static inline int gape_exdiff_apply_chunk(
     uint64_t need = (uint64_t)GAPE_GXDF_HDR_SIZE + ctrl_bytes + (uint64_t)diff_len + (uint64_t)ext_len;
     if (need > chunk_len) return -1;
 
-    const uint8_t *ctrl  = chunk + GAPE_GXDF_HDR_SIZE;
-    const uint8_t *diff  = ctrl + ctrl_bytes;
-    const uint8_t *extra = diff + diff_len;
+    const uint8_t *add_arr  = chunk + GAPE_GXDF_HDR_SIZE;
+    const uint8_t *ext_arr  = add_arr + (size_t)ctrl_cnt * 4;
+    const uint8_t *seek_arr = ext_arr + (size_t)ctrl_cnt * 4;
+    const uint8_t *diff     = chunk + GAPE_GXDF_HDR_SIZE + ctrl_bytes;
+    const uint8_t *extra    = diff + diff_len;
 
     uint8_t *dst = out + out_off;
     size_t dst_pos = 0, d_pos = 0, e_pos = 0;
     int64_t old_pos = 0;
 
     for (uint32_t i = 0; i < ctrl_cnt; i++) {
-        uint32_t add_l  = gape_rd32_le(ctrl + i * 12 + 0);
-        uint32_t ext_l  = gape_rd32_le(ctrl + i * 12 + 4);
-        int32_t  seek_d = (int32_t)gape_rd32_le(ctrl + i * 12 + 8);
+        uint32_t add_l  = gape_rd32_le(add_arr + i * 4);
+        uint32_t ext_l  = gape_rd32_le(ext_arr + i * 4);
+        int32_t  seek_d = (int32_t)gape_rd32_le(seek_arr + i * 4);
 
         if (add_l > out_len - dst_pos || add_l > diff_len - d_pos) return -1;
         if (add_l > 0) {

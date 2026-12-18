@@ -340,9 +340,15 @@ func exdiffEncodeChunk(idx *suffixIndex, newChunk []byte, outOff uint32) []byte 
 	p := gxdfHeaderSize
 	for _, c := range ctrls {
 		binary.LittleEndian.PutUint32(out[p:p+4], c.addLen)
-		binary.LittleEndian.PutUint32(out[p+4:p+8], c.extraLen)
-		binary.LittleEndian.PutUint32(out[p+8:p+12], uint32(c.seekDelta))
-		p += 12
+		p += 4
+	}
+	for _, c := range ctrls {
+		binary.LittleEndian.PutUint32(out[p:p+4], c.extraLen)
+		p += 4
+	}
+	for _, c := range ctrls {
+		binary.LittleEndian.PutUint32(out[p:p+4], uint32(c.seekDelta))
+		p += 4
 	}
 	copy(out[p:], diffBuf)
 	p += len(diffBuf)
@@ -443,17 +449,19 @@ func exdiffDecompress(comp []byte, old []byte, rawSize int64) ([]byte, error) {
 			return nil, errors.New("exdiff: chunk bounds invalid")
 		}
 
-		ctrlSlice := stream[p+gxdfHeaderSize : p+gxdfHeaderSize+ctrlBytes]
+		addSlice := stream[p+gxdfHeaderSize : p+gxdfHeaderSize+ctrlCnt*4]
+		extSlice := stream[p+gxdfHeaderSize+ctrlCnt*4 : p+gxdfHeaderSize+ctrlCnt*8]
+		seekSlice := stream[p+gxdfHeaderSize+ctrlCnt*8 : p+gxdfHeaderSize+ctrlBytes]
 		diffSlice := stream[p+gxdfHeaderSize+ctrlBytes : p+gxdfHeaderSize+ctrlBytes+diffLen]
 		extraSlice := stream[p+gxdfHeaderSize+ctrlBytes+diffLen : chunkEnd]
 
 		dst := out[outOff : outOff+outLen]
 		var dstPos, oldPos, dPos, ePos int64
 		for i := 0; i < ctrlCnt; i++ {
-			off := i * 12
-			addL := int64(binary.LittleEndian.Uint32(ctrlSlice[off : off+4]))
-			extL := int64(binary.LittleEndian.Uint32(ctrlSlice[off+4 : off+8]))
-			seekD := int64(int32(binary.LittleEndian.Uint32(ctrlSlice[off+8 : off+12])))
+			off := i * 4
+			addL := int64(binary.LittleEndian.Uint32(addSlice[off : off+4]))
+			extL := int64(binary.LittleEndian.Uint32(extSlice[off : off+4]))
+			seekD := int64(int32(binary.LittleEndian.Uint32(seekSlice[off : off+4])))
 
 			if dstPos+addL > outLen || dPos+addL > int64(diffLen) {
 				return nil, errors.New("exdiff: add out of bounds")

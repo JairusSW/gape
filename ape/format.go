@@ -477,20 +477,26 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		}
 	}
 
-	// Pick one Zstd base target per arch when no raw PE dictionary covers that arch.
-	// Preference: darwin -> linux -> freebsd -> first available.
+	// Pick one primary Unix Zstd base target per arch (even if Windows PE covers that arch,
+	// because Unix SysV siblings like darwin/amd64 vs linux/amd64 share ABI/calling conventions
+	// and can chain cleanly through our 2-level dict loader!).
+	// Preference: linux -> darwin -> freebsd for winArch (so linux/amd64 stays 1-level fast on Linux),
+	// and darwin -> linux -> freebsd for non-winArch (so darwin/arm64 stays 1-level fast on macOS).
 	archBaseIdx := map[string]int{}
 	for i := range prepared {
 		if prepared[i].compression != CompressionZstd {
 			continue
 		}
 		arch := prepared[i].arch
-		if arch == winArch && len(peDict) > 0 {
-			continue // Windows PE is already the zero-cost raw base for this arch
-		}
 		cur, exists := archBaseIdx[arch]
-		if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
-			archBaseIdx[arch] = i
+		if arch == winArch {
+			if !exists || unixAmd64Priority(prepared[i].os) < unixAmd64Priority(prepared[cur].os) {
+				archBaseIdx[arch] = i
+			}
+		} else {
+			if !exists || baseOSPriority(prepared[i].os) < baseOSPriority(prepared[cur].os) {
+				archBaseIdx[arch] = i
+			}
 		}
 	}
 
@@ -516,14 +522,13 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 		if prepared[i].compression != CompressionZstd {
 			continue
 		}
-		if prepared[i].arch == winArch && len(peDict) > 0 {
+		if len(peDict) > 0 {
 			needPEIdx = true
-		} else if bi, ok := archBaseIdx[prepared[i].arch]; ok && bi != i {
+		}
+		if bi, ok := archBaseIdx[prepared[i].arch]; ok && bi != i {
 			if len(transformed[bi]) > 0 && len(transformed[bi]) <= maxZstdDictBytes {
 				needArchIdx[bi] = true
 			}
-		} else if len(peDict) > 0 {
-			needPEIdx = true
 		}
 	}
 	{
@@ -588,58 +593,54 @@ func compressPreparedPayloads(prepared []preparedUnixPayload, prefix []byte, win
 					return
 				}
 
-				var dict []byte
-				var sidx *suffixIndex
-				baseIdx := dictBaseNone
-				if p.arch == winArch && len(peDict) > 0 {
-					dict = peDict
-					sidx = peSuffixIdx
-					baseIdx = dictBaseWindowsPE
-				} else if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
+				type dictCand struct {
+					dict    []byte
+					sidx    *suffixIndex
+					baseIdx int
+				}
+				var cands []dictCand
+				if bi, ok := archBaseIdx[p.arch]; ok && bi != idx {
 					rawBase := transformed[bi]
 					if len(rawBase) > 0 && len(rawBase) <= maxZstdDictBytes {
-						dict = rawBase
-						sidx = archSuffixIdx[bi]
-						baseIdx = bi
+						cands = append(cands, dictCand{dict: rawBase, sidx: archSuffixIdx[bi], baseIdx: bi})
 					}
-				} else if len(peDict) > 0 {
-					// Cross-arch PE dictionary (e.g. windows/amd64 PE -> darwin/arm64):
-					// shares .rodata/gopclntab/types at zero cost. Sibling targets on the
-					// same arch (e.g. linux/arm64) chain cleanly via the header table.
-					dict = peDict
-					sidx = peSuffixIdx
-					baseIdx = dictBaseWindowsPE
+				}
+				if len(peDict) > 0 && (p.arch == winArch || len(cands) == 0) {
+					cands = append(cands, dictCand{dict: peDict, sidx: peSuffixIdx, baseIdx: dictBaseWindowsPE})
 				}
 
 				best := plain
-				usedDict := false
+				bestBaseIdx := dictBaseNone
+				bestDictLen := 0
 				usedEXDiff := false
 
-				if len(dict) > 0 {
-					if delta, err := zstdBytes(src, dict); err == nil && len(delta) < len(best) {
+				for _, c := range cands {
+					if delta, err := zstdBytes(src, c.dict); err == nil && len(delta) < len(best) {
 						best = delta
-						usedDict = true
+						bestBaseIdx = c.baseIdx
+						bestDictLen = len(c.dict)
 						usedEXDiff = false
 					}
-					if sidx != nil && len(src) >= 4096 {
-						if exd, err := exdiffCompress(sidx, src); err == nil && len(exd) < len(best) {
+					if c.sidx != nil && len(src) >= 4096 {
+						if exd, err := exdiffCompress(c.sidx, src); err == nil && len(exd) < len(best) {
 							best = exd
-							usedDict = true
+							bestBaseIdx = c.baseIdx
+							bestDictLen = len(c.dict)
 							usedEXDiff = true
 						}
 					}
 				}
 
 				p.storedData = best
-				if usedDict {
-					p.dictBaseIdx = baseIdx
-					if baseIdx == dictBaseWindowsPE {
+				if bestBaseIdx != dictBaseNone {
+					p.dictBaseIdx = bestBaseIdx
+					if bestBaseIdx == dictBaseWindowsPE {
 						p.dictOffset = int64(peRawBase)
-						p.dictSize = int64(len(dict))
-						p.dictRawSize = int64(len(dict))
+						p.dictSize = int64(bestDictLen)
+						p.dictRawSize = int64(bestDictLen)
 						p.dictCompressed = false
 					} else {
-						p.dictRawSize = int64(len(dict))
+						p.dictRawSize = int64(bestDictLen)
 						p.dictCompressed = true
 					}
 					if usedEXDiff {
@@ -707,6 +708,19 @@ func baseOSPriority(osName string) int {
 	case "darwin":
 		return 0
 	case "linux":
+		return 1
+	case "freebsd":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func unixAmd64Priority(osName string) int {
+	switch osName {
+	case "linux":
+		return 0
+	case "darwin":
 		return 1
 	case "freebsd":
 		return 2
