@@ -6,9 +6,9 @@
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 /*
- * gape zero-libc, zero-import native fast-loader for Windows (x86_64).
+ * go-ape zero-libc, zero-import native fast-loader for Windows (x86_64).
  *
- * Embedded directly at offset 0 of a compressed gape APE file (with the APE
+ * Embedded directly at offset 0 of a compressed go-ape APE file (with the APE
  * POSIX polyglot stub in the DOS stub). On startup:
  *   1. Resolves kernel32.dll (LoadLibraryA + GetProcAddress) via PEB->Ldr walk
  *      (zero import libraries required for cross-compilation).
@@ -25,14 +25,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GAPE_FREESTANDING_MEM
-#include "gape_hdr.h"
+#define GOAPE_FREESTANDING_MEM
+#include "goape_hdr.h"
 
-#ifdef GAPE_USE_LZMA
-#define GAPE_ACTIVE_COMP GAPE_COMP_LZMA
+#ifdef GOAPE_USE_LZMA
+#define GOAPE_ACTIVE_COMP GOAPE_COMP_LZMA
 #include "third_party/lzmadec.h"
 #else
-#define GAPE_ACTIVE_COMP GAPE_COMP_ZSTD
+#define GOAPE_ACTIVE_COMP GOAPE_COMP_ZSTD
 #define _byteswap_ulong(x)  __builtin_bswap32((uint32_t)(x))
 #define _byteswap_uint64(x) __builtin_bswap64((uint64_t)(x))
 
@@ -139,7 +139,7 @@ static inline uint64_t rd64(const uint8_t *p) {
 
 static int wname_eq_ci(const WCHAR *ws, uint16_t byte_len, const char *ascii) {
     size_t n = byte_len / 2;
-    size_t alen = gape_strlen(ascii);
+    size_t alen = goape_strlen(ascii);
     if (n != alen) return 0;
     for (size_t i = 0; i < n; i++) {
         uint16_t c = ws[i];
@@ -187,7 +187,7 @@ static void *find_export(HMODULE mod, const char *name) {
     const uint16_t *ords  = (const uint16_t *)(base + rd32(exp + 0x24));
     for (uint32_t i = 0; i < num_names; i++) {
         const char *en = (const char *)(base + names[i]);
-        if (gape_streq(en, name)) {
+        if (goape_streq(en, name)) {
             uint16_t ord = ords[i];
             return (void *)(base + funcs[ord]);
         }
@@ -227,8 +227,8 @@ static int init_win_api(struct win_api *api) {
 }
 
 #define MAX_ZSTD_THREADS 4
-#ifdef GAPE_USE_LZMA
-static struct gape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
+#ifdef GOAPE_USE_LZMA
+static struct goape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
 #else
 static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
 #endif
@@ -240,8 +240,8 @@ struct zstd_frame_job {
     size_t         dst_len;
     size_t         dst_off;
     int            bcj_x86;
-#ifdef GAPE_USE_LZMA
-    struct gape_lzma_state *lzma_st;
+#ifdef GOAPE_USE_LZMA
+    struct goape_lzma_state *lzma_st;
     uint8_t        lzma_prop;
 #else
     uint8_t       *dctx_buf;
@@ -252,8 +252,8 @@ struct zstd_frame_job {
 
 static DWORD zstd_frame_worker(LPVOID arg) {
     struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
-#ifdef GAPE_USE_LZMA
-    if (gape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
+#ifdef GOAPE_USE_LZMA
+    if (goape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
         j->ok = 0;
         return 1;
     }
@@ -271,7 +271,7 @@ static DWORD zstd_frame_worker(LPVOID arg) {
     }
 #endif
     if (j->bcj_x86) {
-        gape_bcj_x86_decode_at(j->dst, j->dst_len, j->dst_off);
+        goape_bcj_x86_decode_at(j->dst, j->dst_len, j->dst_off);
     }
     j->ok = 1;
     return 0;
@@ -287,18 +287,18 @@ static int decompress_zstd_win(
     int nframes = 0;
     size_t sp = 0, dp = 0;
 
-#ifdef GAPE_USE_LZMA
-    if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
-    uint32_t nf = gape_rd32_le(src + 4);
+#ifdef GOAPE_USE_LZMA
+    if (src_len < GOAPE_GLZM_HDR_SIZE || goape_rd32_le(src) != GOAPE_GLZM_MAGIC) return -1;
+    uint32_t nf = goape_rd32_le(src + 4);
     if (nf == 0 || nf > MAX_ZSTD_THREADS) return -1;
-    size_t data_off = GAPE_GLZM_HDR_SIZE + (size_t)nf * GAPE_GLZM_ENT_SIZE;
+    size_t data_off = GOAPE_GLZM_HDR_SIZE + (size_t)nf * GOAPE_GLZM_ENT_SIZE;
     if (data_off > src_len) return -1;
     sp = data_off;
     for (uint32_t i = 0; i < nf; i++) {
-        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
-        size_t cl = gape_rd32_le(ent + 0);
-        size_t rl = gape_rd32_le(ent + 4);
-        uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+        const uint8_t *ent = src + GOAPE_GLZM_HDR_SIZE + (size_t)i * GOAPE_GLZM_ENT_SIZE;
+        size_t cl = goape_rd32_le(ent + 0);
+        size_t rl = goape_rd32_le(ent + 4);
+        uint8_t pr = (uint8_t)goape_rd32_le(ent + 8);
         if (cl < 5 || cl > src_len - sp || rl > out_len - dp) return -1;
         jobs[i].src = src + sp;
         jobs[i].src_len = cl;
@@ -372,7 +372,7 @@ static int decompress_zstd_win(
         return 0;
     }
 
-#ifdef GAPE_USE_LZMA
+#ifdef GOAPE_USE_LZMA
     return -1;
 #else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
@@ -381,7 +381,7 @@ static int decompress_zstd_win(
     size_t rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
     if (ZSTD_isError(rn) || rn != out_len) return -1;
     if (bcj_x86) {
-        gape_bcj_decode_chunked_isa(out, out_len, GAPE_BCJ_X86);
+        goape_bcj_decode_chunked_isa(out, out_len, GOAPE_BCJ_X86);
     }
     return 0;
 #endif
@@ -598,7 +598,7 @@ static int exec_pe_in_memory(
 
 static WCHAR g_path_buf[32768];
 
-DWORD gape_win_entry(void) {
+DWORD goape_win_entry(void) {
     struct win_api api;
     if (init_win_api(&api) != 0) return 125;
 
@@ -631,10 +631,10 @@ DWORD gape_win_entry(void) {
     }
 
     size_t hdr_len = (size_t)(fsz < 4096 ? fsz : 4096);
-    struct gape_entry e;
-    if (gape_parse_entry_key((const char *)view, hdr_len, TARGET_KEY, &e) != 0 ||
-        e.comp != GAPE_ACTIVE_COMP || e.raw == 0 || e.len == 0 ||
-        e.dlen > 0 || (e.dflags & GAPE_FILTER_EXDIFF) != 0 ||
+    struct goape_entry e;
+    if (goape_parse_entry_key((const char *)view, hdr_len, TARGET_KEY, &e) != 0 ||
+        e.comp != GOAPE_ACTIVE_COMP || e.raw == 0 || e.len == 0 ||
+        e.dlen > 0 || (e.dflags & GOAPE_FILTER_EXDIFF) != 0 ||
         e.off > (uint64_t)fsz || e.len > (uint64_t)fsz - e.off) {
         api.UnmapViewOfFile(view);
         api.CloseHandle(hmap);
@@ -650,7 +650,7 @@ DWORD gape_win_entry(void) {
         api.ExitProcess(125);
     }
 
-    int bcj_x86 = (e.dflags & GAPE_FILTER_BCJ_X86) != 0;
+    int bcj_x86 = (e.dflags & GOAPE_FILTER_BCJ_X86) != 0;
     if (decompress_zstd_win(&api, decomp, (size_t)e.raw, view + e.off, (size_t)e.len, bcj_x86) != 0) {
         api.VirtualFree(decomp, 0, MEM_RELEASE);
         api.UnmapViewOfFile(view);

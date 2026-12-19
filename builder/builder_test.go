@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/go-ape/ape"
 )
 
 func TestBuildAndExecuteFullMatrix(t *testing.T) {
@@ -53,7 +53,7 @@ func main() {
 	fmt.Printf("plat=%s base=%s args=%v\n", plat, filepath.Base(os.Args[0]), os.Args[1:])
 }
 `
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/gapetest\n\ngo 1.22\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/goapetest\n\ngo 1.22\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
@@ -77,7 +77,7 @@ func main() {
 	}
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+	env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 
 	if runtime.GOOS != "windows" {
 		// 1. Cold run & warm run across available POSIX shells.
@@ -262,9 +262,9 @@ func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.G
 	}
 
 	if runtime.GOOS != "windows" {
-		// 1. Virgin empty cache dir (bootstraps .gape-ldr-1 and execs).
+		// 1. Virgin empty cache dir (bootstraps .go-ape-ldr-1 and execs).
 		cacheDir := filepath.Join(t.TempDir(), "fresh-cache")
-		env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 		for _, pass := range []string{"virgin-cold", "warm"} {
 			cmd := exec.Command("/bin/sh", outPath, "hello")
 			cmd.Env = env
@@ -286,7 +286,7 @@ func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.G
 		// Verify Linux auto-installed the shared 1.8 KiB memfd loader; on macOS,
 		// install the optional universal loader and verify zero-fork cold + Rosetta paths.
 		if runtime.GOOS == "linux" {
-			if _, err := os.Stat(filepath.Join(cacheDir, ".gape-ldr-"+ape.LoaderVersion)); err != nil {
+			if _, err := os.Stat(filepath.Join(cacheDir, ".go-ape-ldr-"+ape.LoaderVersion)); err != nil {
 				t.Fatalf("expected Linux auto-bootstrapped loader in cacheDir: %v", err)
 			}
 		} else {
@@ -296,10 +296,10 @@ func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.G
 		}
 
 		// 2. Cold unseen binary with loader already installed (zero-fork shell path!).
-		// Remove cached payload while keeping .gape-ldr-1.
+		// Remove cached payload while keeping .go-ape-ldr-1.
 		entries, _ := os.ReadDir(cacheDir)
 		for _, e := range entries {
-			if !strings.HasPrefix(e.Name(), ".gape-ldr-") {
+			if !strings.HasPrefix(e.Name(), ".go-ape-ldr-") {
 				_ = os.RemoveAll(filepath.Join(cacheDir, e.Name()))
 			}
 		}
@@ -310,7 +310,7 @@ func main() { fmt.Printf("fast=%s/%s base=%s args=%v\n", runtime.GOOS, runtime.G
 			t.Fatalf("cold-with-ldr failed: err=%v out=%q", err, out)
 		}
 
-		// 3. Rosetta 2 using the SAME universal .gape-ldr-1 in cacheDir!
+		// 3. Rosetta 2 using the SAME universal .go-ape-ldr-1 in cacheDir!
 		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 			if err := exec.Command("arch", "-x86_64", "true").Run(); err == nil {
 				rcmd := exec.Command("arch", "-x86_64", "/bin/sh", outPath, "rosetta-ldr")

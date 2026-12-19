@@ -11,7 +11,7 @@ package ape
 
 import "fmt"
 
-// ValidateTarget checks whether target is supported by gape's APE format.
+// ValidateTarget checks whether target is supported by go-ape's APE format.
 func ValidateTarget(t Target) error {
 	switch t.OS {
 	case "windows":

@@ -1,5 +1,12 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
+
 /*
- * Minimal freestanding C99 LZMA1 raw decoder for gape native fast-loaders.
+ * Minimal freestanding C99 LZMA1 raw decoder for go-ape native fast-loaders.
  * Based on the public-domain LZMA specification (Igor Pavlov).
  *
  * - Zero libc dependencies, zero heap allocations (~28 KiB caller-provided state)
@@ -10,8 +17,8 @@
  * - Compiled code size: ~3.5 KiB (10x smaller than zstddeclib.c!)
  */
 
-#ifndef GAPE_LZMADEC_H
-#define GAPE_LZMADEC_H
+#ifndef GOAPE_LZMADEC_H
+#define GOAPE_LZMADEC_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -22,7 +29,7 @@
 #define LZMA_MAX_PB     16
 #define LZMA_MAX_LCLP   4
 
-struct gape_lzma_len_dec {
+struct goape_lzma_len_dec {
     uint16_t choice;
     uint16_t choice2;
     uint16_t low[LZMA_MAX_PB][8];
@@ -30,7 +37,7 @@ struct gape_lzma_len_dec {
     uint16_t high[256];
 };
 
-struct gape_lzma_state {
+struct goape_lzma_state {
     uint16_t is_match[LZMA_NUM_STATES][LZMA_MAX_PB];
     uint16_t is_rep[LZMA_NUM_STATES];
     uint16_t is_rep_g0[LZMA_NUM_STATES];
@@ -40,8 +47,8 @@ struct gape_lzma_state {
     uint16_t pos_slot[4][64];
     uint16_t spec_pos[128];
     uint16_t align[16];
-    struct gape_lzma_len_dec match_len;
-    struct gape_lzma_len_dec rep_len;
+    struct goape_lzma_len_dec match_len;
+    struct goape_lzma_len_dec rep_len;
     uint16_t lit_probs[768 << LZMA_MAX_LCLP];
 };
 
@@ -91,8 +98,8 @@ struct gape_lzma_state {
  * directly into dst[0..dst_len).
  * Returns 0 on success, -1 on error.
  */
-static int gape_lzma1_decode(
-    struct gape_lzma_state *st,
+static int goape_lzma1_decode(
+    struct goape_lzma_state *st,
     uint8_t *dst, size_t dst_len,
     const uint8_t *src, size_t src_len,
     uint8_t prop
@@ -158,7 +165,7 @@ static int gape_lzma1_decode(
         } else {
             LZMA_UPDATE_1(p);
             uint32_t len;
-            struct gape_lzma_len_dec *ld;
+            struct goape_lzma_len_dec *ld;
             int is_rep_branch = 0;
             p = &st->is_rep[state];
             LZMA_IF_BIT_0(p) {
@@ -308,4 +315,4 @@ static int gape_lzma1_decode(
 #undef LZMA_GET_BIT
 #undef LZMA_TREE_DECODE
 
-#endif /* GAPE_LZMADEC_H */
+#endif /* GOAPE_LZMADEC_H */

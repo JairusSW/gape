@@ -5,16 +5,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-// Package gape compiles Go and TinyGo programs into Actually Portable
+// Package goape compiles Go and TinyGo programs into Actually Portable
 // Executables (APE) that run natively across Windows, macOS, Linux, FreeBSD,
 // NetBSD, OpenBSD, and IBM PC BIOS from a single .com file.
 //
 // For most use cases, a single call to [Build] is all you need:
 //
-//	res, err := gape.Build(ctx, "./cmd/myapp", "myapp.com")
+//	res, err := goape.Build(ctx, "./cmd/myapp", "myapp.com")
 //
 // Bundled assets stored inside the APE's PKZIP overlay can be read at runtime
-// from any platform using the zero-dependency [github.com/JairusSW/gape/zipfs]
+// from any platform using the zero-dependency [github.com/JairusSW/go-ape/zipfs]
 // package (or [OpenZip]):
 //
 //	zfs, err := zipfs.Open()
@@ -25,10 +25,10 @@
 //	data, err := fs.ReadFile(zfs, "assets/hello.txt")
 //
 // Lower-level packing, multi-target build hooks, and ZIP mounting remain
-// available directly in the [github.com/JairusSW/gape/ape],
-// [github.com/JairusSW/gape/builder], and [github.com/JairusSW/gape/zipfs]
+// available directly in the [github.com/JairusSW/go-ape/ape],
+// [github.com/JairusSW/go-ape/builder], and [github.com/JairusSW/go-ape/zipfs]
 // subpackages.
-package gape
+package goape
 
 import (
 	"context"
@@ -36,15 +36,15 @@ import (
 	"io"
 	"os"
 
-	"github.com/JairusSW/gape/ape"
-	"github.com/JairusSW/gape/builder"
-	"github.com/JairusSW/gape/zipfs"
+	"github.com/JairusSW/go-ape/ape"
+	"github.com/JairusSW/go-ape/builder"
+	"github.com/JairusSW/go-ape/zipfs"
 )
 
-// FormatVersion identifies the gape APE container format.
+// FormatVersion identifies the go-ape APE container format.
 const FormatVersion = ape.FormatVersion
 
-// Core type aliases re-exported so callers only need to import "github.com/JairusSW/gape".
+// Core type aliases re-exported so callers only need to import "github.com/JairusSW/go-ape".
 type (
 	Target        = ape.Target
 	Payload       = ape.Payload
@@ -62,7 +62,7 @@ const (
 	// decompressed directly into RAM by tiny (~6-28 KiB) native loaders (default).
 	LZMA Compression = ape.CompressionLZMA
 	// Zstd compresses Unix payloads with Zstd + EXDiff + BCJ, decompressed
-	// directly into RAM by gape's native SIMD loaders for fastest startup.
+	// directly into RAM by go-ape's native SIMD loaders for fastest startup.
 	Zstd Compression = ape.CompressionZstd
 	// Gzip compresses Unix payloads with portable gzip.
 	Gzip Compression = ape.CompressionGzip
@@ -116,7 +116,7 @@ func Build(ctx context.Context, pkg, output string, opts ...BuildOption) (*Resul
 	}
 
 	if cfg.explicitSet && (cfg.osSpec != "" || cfg.archSpec != "" || cfg.targetsSpec != "") {
-		return nil, fmt.Errorf("gape: cannot combine WithTargetList with WithOS, WithArch, or WithTargets")
+		return nil, fmt.Errorf("go-ape: cannot combine WithTargetList with WithOS, WithArch, or WithTargets")
 	}
 	if !cfg.explicitSet {
 		sel, err := builder.ResolveTargets(cfg.osSpec, cfg.archSpec, cfg.targetsSpec)
@@ -239,7 +239,7 @@ func WithNoLoader() BuildOption {
 	}
 }
 
-// WithNoControlFlags disables --assimilate and --gape-info so all arguments are
+// WithNoControlFlags disables --assimilate and --go-ape-info so all arguments are
 // forwarded verbatim to the compiled Go binary.
 func WithNoControlFlags() BuildOption {
 	return func(c *buildConfig) error {
@@ -250,7 +250,7 @@ func WithNoControlFlags() BuildOption {
 
 // WithAutoAssimilate causes the Unix bootstrapper to atomically replace the APE
 // file in-place with the host's native executable on first run (when writable
-// and GAPE_NO_ASSIMILATE is unset), giving 0ms native startup thereafter.
+// and GOAPE_NO_ASSIMILATE is unset), giving 0ms native startup thereafter.
 func WithAutoAssimilate() BuildOption {
 	return func(c *buildConfig) error {
 		c.opts.PackOptions.AutoAssimilate = true
@@ -299,7 +299,7 @@ func WithAssetFile(zipPath, diskPath string) BuildOption {
 	return func(c *buildConfig) error {
 		data, err := os.ReadFile(diskPath)
 		if err != nil {
-			return fmt.Errorf("gape: read asset %q: %w", diskPath, err)
+			return fmt.Errorf("go-ape: read asset %q: %w", diskPath, err)
 		}
 		c.opts.PackOptions.ExtraAssets = append(c.opts.PackOptions.ExtraAssets, Asset{
 			Path: zipPath,
@@ -309,7 +309,7 @@ func WithAssetFile(zipPath, diskPath string) BuildOption {
 	}
 }
 
-// WithMetadata attaches a key-value entry to .gape/manifest.json.
+// WithMetadata attaches a key-value entry to .go-ape/manifest.json.
 func WithMetadata(key, value string) BuildOption {
 	return func(c *buildConfig) error {
 		if c.opts.PackOptions.Metadata == nil {
@@ -324,7 +324,7 @@ func WithMetadata(key, value string) BuildOption {
 func WithJobs(n int) BuildOption {
 	return func(c *buildConfig) error {
 		if n < 1 {
-			return fmt.Errorf("gape: jobs must be >= 1, got %d", n)
+			return fmt.Errorf("go-ape: jobs must be >= 1, got %d", n)
 		}
 		c.opts.Concurrency = n
 		return nil
@@ -426,7 +426,7 @@ func PackNoLoader() PackOption {
 	}
 }
 
-// PackNoControlFlags disables --assimilate and --gape-info.
+// PackNoControlFlags disables --assimilate and --go-ape-info.
 func PackNoControlFlags() PackOption {
 	return func(o *ape.Options) error {
 		o.NoControlFlags = true
@@ -453,7 +453,7 @@ func PackAsset(zipPath string, data []byte) PackOption {
 	}
 }
 
-// PackMetadata attaches a key-value entry to .gape/manifest.json.
+// PackMetadata attaches a key-value entry to .go-ape/manifest.json.
 func PackMetadata(key, value string) PackOption {
 	return func(o *ape.Options) error {
 		if o.Metadata == nil {
@@ -497,18 +497,18 @@ func OpenZipFile(path string) (*ZipFS, error) {
 }
 
 // InstallLoader pre-installs the shared native fast-loader for the current host
-// into cacheDir (or the default gape cache directory if empty).
+// into cacheDir (or the default go-ape cache directory if empty).
 func InstallLoader(cacheDir string) (string, error) {
 	return ape.InstallHostLoader(cacheDir)
 }
 
-// InstallBinfmt registers gape's native fast-loader with Linux binfmt_misc
+// InstallBinfmt registers go-ape's native fast-loader with Linux binfmt_misc
 // (requires root on Linux), eliminating /bin/sh startup overhead completely.
 func InstallBinfmt(loaderPath string) (string, error) {
 	return ape.InstallBinfmt(loaderPath)
 }
 
-// UninstallBinfmt removes the gape binfmt_misc registration on Linux.
+// UninstallBinfmt removes the go-ape binfmt_misc registration on Linux.
 func UninstallBinfmt() error {
 	return ape.UninstallBinfmt()
 }

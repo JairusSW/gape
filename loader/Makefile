@@ -5,10 +5,10 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-# Reproducible build script for gape's tiny native fast-loaders.
+# Reproducible build script for go-ape's tiny native fast-loaders.
 # Requires clang (macOS) and clang+lld (Linux/FreeBSD freestanding zero-libc).
 # Outputs are stored gzip-compressed (.bin.gz) so embedding them adds only ~17-34 KiB
-# to an APE file and is extracted once per host into ~/.cache/gape/.gape-ldr-3.
+# to an APE file and is extracted once per host into ~/.cache/go-ape/.go-ape-ldr-1l.
 
 .PHONY: all darwin linux freebsd windows lzma clean
 
@@ -26,7 +26,7 @@ all: darwin linux freebsd windows lzma
 
 darwin: ../ape/loaders/darwin_universal.bin.gz
 
-../ape/loaders/darwin_universal.bin.gz: loader_darwin.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/darwin_universal.bin.gz: loader_darwin.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang -arch arm64 -Os -mmacosx-version-min=11.0 -Wall -Wextra -Wl,-dead_strip -o ../ape/loaders/.darwin_arm64.bin loader_darwin.c
 	strip -x ../ape/loaders/.darwin_arm64.bin
@@ -40,13 +40,13 @@ darwin: ../ape/loaders/darwin_universal.bin.gz
 
 linux: ../ape/loaders/linux_amd64.bin.gz ../ape/loaders/linux_arm64.bin.gz
 
-../ape/loaders/linux_amd64.bin.gz: loader_linux.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/linux_amd64.bin.gz: loader_linux.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang --target=x86_64-linux-gnu -fuse-ld=lld $(FREESTANDING_CFLAGS) -o ../ape/loaders/.linux_amd64.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_amd64.bin > $@
 	rm -f ../ape/loaders/.linux_amd64.bin
 
-../ape/loaders/linux_arm64.bin.gz: loader_linux.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/linux_arm64.bin.gz: loader_linux.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang --target=aarch64-linux-gnu -fuse-ld=lld $(FREESTANDING_ARM64_CFLAGS) -o ../ape/loaders/.linux_arm64.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_arm64.bin > $@
@@ -54,13 +54,13 @@ linux: ../ape/loaders/linux_amd64.bin.gz ../ape/loaders/linux_arm64.bin.gz
 
 freebsd: ../ape/loaders/freebsd_amd64.bin.gz ../ape/loaders/freebsd_arm64.bin.gz
 
-../ape/loaders/freebsd_amd64.bin.gz: loader_freebsd.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/freebsd_amd64.bin.gz: loader_freebsd.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang --target=x86_64-unknown-freebsd13 -fuse-ld=lld $(FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_amd64.bin loader_freebsd.c
 	gzip -9 -n -c ../ape/loaders/.freebsd_amd64.bin > $@
 	rm -f ../ape/loaders/.freebsd_amd64.bin
 
-../ape/loaders/freebsd_arm64.bin.gz: loader_freebsd.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/freebsd_arm64.bin.gz: loader_freebsd.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang --target=aarch64-unknown-freebsd13 -fuse-ld=lld $(FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_arm64.bin loader_freebsd.c
 	gzip -9 -n -c ../ape/loaders/.freebsd_arm64.bin > $@
@@ -68,12 +68,12 @@ freebsd: ../ape/loaders/freebsd_amd64.bin.gz ../ape/loaders/freebsd_arm64.bin.gz
 
 windows: ../ape/loaders/windows_amd64.bin.gz
 
-../ape/loaders/windows_amd64.bin.gz: loader_windows.c gape_hdr.h third_party/zstddeclib.c
+../ape/loaders/windows_amd64.bin.gz: loader_windows.c goape_hdr.h third_party/zstddeclib.c
 	@mkdir -p ../ape/loaders
 	clang --target=x86_64-pc-windows-msvc -Oz -ffreestanding -fno-stack-protector \
 		-mno-stack-arg-probe -Ifreestanding_inc -Wall -Wextra \
 		-c -o ../ape/loaders/.windows_amd64.obj loader_windows.c
-	lld-link /entry:gape_win_entry /subsystem:console /nodefaultlib \
+	lld-link /entry:goape_win_entry /subsystem:console /nodefaultlib \
 		/base:0x170000000 /fixed:no /dynamicbase /nxcompat \
 		/merge:.rdata=.text /filealign:512 /opt:ref /opt:icf \
 		/out:../ape/loaders/.windows_amd64.bin ../ape/loaders/.windows_amd64.obj
@@ -97,11 +97,11 @@ LZMA_FREESTANDING_ARM64_CFLAGS = -O2 -ffreestanding -nostdlib -static \
 	-ffunction-sections -fdata-sections -Ifreestanding_inc -Wall -Wextra \
 	-Wl,--gc-sections,--build-id=none,-s,-z,max-page-size=65536,--image-base=0x70000000
 
-LZMA_DARWIN_CFLAGS = -O2 -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
+LZMA_DARWIN_CFLAGS = -O2 -DGOAPE_USE_LZMA -mmacosx-version-min=11.0 \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-stack-protector -fomit-frame-pointer \
 	-Wall -Wextra -Wl,-dead_strip,-S,-x
 
-../ape/loaders/darwin_universal_lzma.bin.gz: loader_darwin.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/darwin_universal_lzma.bin.gz: loader_darwin.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
 	clang -arch arm64 $(LZMA_DARWIN_CFLAGS) -o ../ape/loaders/.darwin_arm64_lzma.bin loader_darwin.c
 	strip -x ../ape/loaders/.darwin_arm64_lzma.bin
@@ -113,36 +113,36 @@ LZMA_DARWIN_CFLAGS = -O2 -DGAPE_USE_LZMA -mmacosx-version-min=11.0 \
 	gzip -9 -n -c ../ape/loaders/.darwin_universal_lzma.bin > $@
 	rm -f ../ape/loaders/.darwin_arm64_lzma.bin ../ape/loaders/.darwin_amd64_lzma.bin ../ape/loaders/.darwin_universal_lzma.bin
 
-../ape/loaders/linux_amd64_lzma.bin.gz: loader_linux.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/linux_amd64_lzma.bin.gz: loader_linux.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=x86_64-linux-gnu -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.linux_amd64_lzma.bin loader_linux.c
+	clang --target=x86_64-linux-gnu -fuse-ld=lld -DGOAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.linux_amd64_lzma.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_amd64_lzma.bin > $@
 	rm -f ../ape/loaders/.linux_amd64_lzma.bin
 
-../ape/loaders/linux_arm64_lzma.bin.gz: loader_linux.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/linux_arm64_lzma.bin.gz: loader_linux.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=aarch64-linux-gnu -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_ARM64_CFLAGS) -o ../ape/loaders/.linux_arm64_lzma.bin loader_linux.c
+	clang --target=aarch64-linux-gnu -fuse-ld=lld -DGOAPE_USE_LZMA $(LZMA_FREESTANDING_ARM64_CFLAGS) -o ../ape/loaders/.linux_arm64_lzma.bin loader_linux.c
 	gzip -9 -n -c ../ape/loaders/.linux_arm64_lzma.bin > $@
 	rm -f ../ape/loaders/.linux_arm64_lzma.bin
 
-../ape/loaders/freebsd_amd64_lzma.bin.gz: loader_freebsd.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/freebsd_amd64_lzma.bin.gz: loader_freebsd.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=x86_64-unknown-freebsd13 -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_amd64_lzma.bin loader_freebsd.c
+	clang --target=x86_64-unknown-freebsd13 -fuse-ld=lld -DGOAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_amd64_lzma.bin loader_freebsd.c
 	gzip -9 -n -c ../ape/loaders/.freebsd_amd64_lzma.bin > $@
 	rm -f ../ape/loaders/.freebsd_amd64_lzma.bin
 
-../ape/loaders/freebsd_arm64_lzma.bin.gz: loader_freebsd.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/freebsd_arm64_lzma.bin.gz: loader_freebsd.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=aarch64-unknown-freebsd13 -fuse-ld=lld -DGAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_arm64_lzma.bin loader_freebsd.c
+	clang --target=aarch64-unknown-freebsd13 -fuse-ld=lld -DGOAPE_USE_LZMA $(LZMA_FREESTANDING_CFLAGS) -o ../ape/loaders/.freebsd_arm64_lzma.bin loader_freebsd.c
 	gzip -9 -n -c ../ape/loaders/.freebsd_arm64_lzma.bin > $@
 	rm -f ../ape/loaders/.freebsd_arm64_lzma.bin
 
-../ape/loaders/windows_amd64_lzma.bin.gz: loader_windows.c gape_hdr.h third_party/lzmadec.h
+../ape/loaders/windows_amd64_lzma.bin.gz: loader_windows.c goape_hdr.h third_party/lzmadec.h
 	@mkdir -p ../ape/loaders
-	clang --target=x86_64-pc-windows-msvc -O2 -DGAPE_USE_LZMA -ffreestanding -fno-stack-protector \
+	clang --target=x86_64-pc-windows-msvc -O2 -DGOAPE_USE_LZMA -ffreestanding -fno-stack-protector \
 		-mno-stack-arg-probe -Ifreestanding_inc -Wall -Wextra \
 		-c -o ../ape/loaders/.windows_amd64_lzma.obj loader_windows.c
-	lld-link /entry:gape_win_entry /subsystem:console /nodefaultlib \
+	lld-link /entry:goape_win_entry /subsystem:console /nodefaultlib \
 		/base:0x170000000 /fixed:no /dynamicbase /nxcompat \
 		/merge:.rdata=.text /filealign:512 /opt:ref /opt:icf \
 		/out:../ape/loaders/.windows_amd64_lzma.bin ../ape/loaders/.windows_amd64_lzma.obj

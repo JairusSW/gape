@@ -1,7 +1,7 @@
 package main
 import ("fmt"; "io/fs"; "os"; "path/filepath")
 func main() {
-	d, _ := os.MkdirTemp("", "gape-dfs-*")
+	d, _ := os.MkdirTemp("", "go-ape-dfs-*")
 	defer os.RemoveAll(d)
 	_ = os.WriteFile(filepath.Join(d, "x.txt"), []byte("dirfs"), 0644)
 	b, err := fs.ReadFile(os.DirFS(d), "x.txt")

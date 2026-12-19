@@ -20,7 +20,7 @@ func (t *Trie) Has(s string) bool {
 }
 func main() {
 	tr := &Trie{}
-	for _, w := range []string{"go", "gape", "ape", "apple"} { tr.Insert(w) }
-	if !tr.Has("gape") || tr.Has("gap") || !tr.Has("apple") { panic("trie") }
+	for _, w := range []string{"go", "goape", "ape", "apple"} { tr.Insert(w) }
+	if !tr.Has("goape") || tr.Has("gap") || !tr.Has("apple") { panic("trie") }
 	fmt.Println("OK: algorithms/trie")
 }

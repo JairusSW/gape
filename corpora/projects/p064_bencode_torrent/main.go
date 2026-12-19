@@ -193,7 +193,7 @@ func BuildTorrent(announce, name string, payload []byte, pieceLen int) ([]byte, 
 
 	root := map[string]any{
 		"announce":   announce,
-		"created by": "gape-bencode",
+		"created by": "go-ape-bencode",
 		"info":       info,
 	}
 	torrentBytes, err := BencodeEncode(root)

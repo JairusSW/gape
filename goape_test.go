@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-package gape_test
+package goape_test
 
 import (
 	"bytes"
@@ -20,8 +20,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/JairusSW/gape"
-	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/go-ape"
+	"github.com/JairusSW/go-ape/ape"
 )
 
 func TestRootAPIEndToEndChdirSpacesAndConcurrency(t *testing.T) {
@@ -38,7 +38,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/JairusSW/gape/zipfs"
+	"github.com/JairusSW/go-ape/zipfs"
 )
 
 func main() {
@@ -73,7 +73,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goMod := fmt.Sprintf("module example.com/rootapitest\n\ngo 1.22\n\nrequire github.com/JairusSW/gape v0.0.0\n\nreplace github.com/JairusSW/gape => %s\n", repoRoot)
+	goMod := fmt.Sprintf("module example.com/rootapitest\n\ngo 1.22\n\nrequire github.com/JairusSW/go-ape v0.0.0\n\nreplace github.com/JairusSW/go-ape => %s\n", repoRoot)
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -88,37 +88,37 @@ func main() {
 	}
 	outPath := filepath.Join(spaceDir, "hello world.com")
 
-	res, err := gape.Build(context.Background(), ".", outPath,
-		gape.WithDir(dir),
-		gape.WithTargets("windows/amd64,linux/amd64,darwin/arm64"),
-		gape.WithAsset("assets/msg.txt", []byte("from-zipfs")),
-		gape.WithMetadata("release", "1.0.0"),
-		gape.WithEnv("GOWORK=off"),
+	res, err := goape.Build(context.Background(), ".", outPath,
+		goape.WithDir(dir),
+		goape.WithTargets("windows/amd64,linux/amd64,darwin/arm64"),
+		goape.WithAsset("assets/msg.txt", []byte("from-zipfs")),
+		goape.WithMetadata("release", "1.0.0"),
+		goape.WithEnv("GOWORK=off"),
 	)
 	if err != nil {
-		t.Fatalf("gape.Build: %v", err)
+		t.Fatalf("goape.Build: %v", err)
 	}
 	if res.Size <= 0 || res.Manifest.Metadata["release"] != "1.0.0" {
 		t.Fatalf("unexpected Build result: %+v", res)
 	}
 
-	m, err := gape.Inspect(outPath)
+	m, err := goape.Inspect(outPath)
 	if err != nil {
-		t.Fatalf("gape.Inspect: %v", err)
+		t.Fatalf("goape.Inspect: %v", err)
 	}
 	if len(m.Entries) != 3 {
 		t.Fatalf("entries = %d, want 3", len(m.Entries))
 	}
-	if _, err := gape.Verify(outPath); err != nil {
-		t.Fatalf("gape.Verify: %v", err)
+	if _, err := goape.Verify(outPath); err != nil {
+		t.Fatalf("goape.Verify: %v", err)
 	}
-	rawLinux, err := gape.Extract(outPath, "linux/amd64")
+	rawLinux, err := goape.Extract(outPath, "linux/amd64")
 	if err != nil || !bytes.HasPrefix(rawLinux, []byte("\x7fELF")) {
-		t.Fatalf("gape.Extract linux/amd64 failed: err=%v prefix=%x", err, rawLinux[:min(4, len(rawLinux))])
+		t.Fatalf("goape.Extract linux/amd64 failed: err=%v prefix=%x", err, rawLinux[:min(4, len(rawLinux))])
 	}
-	zfs, err := gape.OpenZipFile(outPath)
+	zfs, err := goape.OpenZipFile(outPath)
 	if err != nil {
-		t.Fatalf("gape.OpenZipFile: %v", err)
+		t.Fatalf("goape.OpenZipFile: %v", err)
 	}
 	gotAsset, err := fs.ReadFile(zfs, "assets/msg.txt")
 	_ = zfs.Close()
@@ -127,9 +127,9 @@ func main() {
 	}
 
 	if runtime.GOOS != "windows" {
-		// 16-way concurrent virgin cold-start stress test with SPACES in GAPE_CACHE_DIR!
+		// 16-way concurrent virgin cold-start stress test with SPACES in GOAPE_CACHE_DIR!
 		cacheDir := filepath.Join(t.TempDir(), "cache with spaces")
-		env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 
 		const workers = 16
 		var wg sync.WaitGroup
@@ -153,13 +153,13 @@ func main() {
 			t.Fatal(err)
 		}
 
-		// Confirm zero payload files were written on disk on macOS/Linux (only .gape-ldr-*).
+		// Confirm zero payload files were written on disk on macOS/Linux (only .go-ape-ldr-*).
 		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 			entries, err := os.ReadDir(cacheDir)
 			if err != nil {
 				t.Fatalf("ReadDir(%s): %v", cacheDir, err)
 			}
-			if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".gape-ldr-") {
+			if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".go-ape-ldr-") {
 				var names []string
 				for _, e := range entries {
 					names = append(names, e.Name())
@@ -170,7 +170,7 @@ func main() {
 	}
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		target := runtime.GOOS + "/" + runtime.GOARCH
-		native, err := gape.Extract(outPath, target)
+		native, err := goape.Extract(outPath, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,13 +211,13 @@ func main() {
 					launcher = loader
 				}
 				cmd := exec.Command(launcher, app, "first")
-				cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir, "GAPE_NO_ASSIMILATE=")
+				cmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir, "GOAPE_NO_ASSIMILATE=")
 				if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[first]" {
 					t.Fatalf("first launch: %v, %s", err, out)
 				}
 				if tc.noLoader {
 					cmd := exec.Command(launcher, app, "reexec")
-					cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+					cmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 					if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "msg=from-zipfs args=[child]" {
 						t.Fatalf("native self-reexec: %v, %s", err, out)
 					}
@@ -235,22 +235,22 @@ func main() {
 }
 
 func TestRootAPIValidationErrors(t *testing.T) {
-	if _, err := gape.Build(context.Background(), ".", "out.com", gape.WithJobs(0)); err == nil {
+	if _, err := goape.Build(context.Background(), ".", "out.com", goape.WithJobs(0)); err == nil {
 		t.Fatal("expected error for WithJobs(0)")
 	}
-	if _, err := gape.Build(context.Background(), ".", "out.com", gape.WithCompression("lzma")); err == nil {
+	if _, err := goape.Build(context.Background(), ".", "out.com", goape.WithCompression("lzma")); err == nil {
 		t.Fatal("expected error for unsupported compression")
 	}
-	if _, err := gape.Build(context.Background(), ".", "out.com",
-		gape.WithOS("linux"),
-		gape.WithTargetList(gape.Target{OS: "linux", Arch: "amd64"}),
+	if _, err := goape.Build(context.Background(), ".", "out.com",
+		goape.WithOS("linux"),
+		goape.WithTargetList(goape.Target{OS: "linux", Arch: "amd64"}),
 	); err == nil {
 		t.Fatal("expected error combining WithOS and WithTargetList")
 	}
-	if _, err := gape.Build(context.Background(), ".", "out.com", gape.WithAssetFile("a", "/nonexistent/path/xyz")); err == nil {
+	if _, err := goape.Build(context.Background(), ".", "out.com", goape.WithAssetFile("a", "/nonexistent/path/xyz")); err == nil {
 		t.Fatal("expected error for missing WithAssetFile")
 	}
-	if _, err := gape.Extract("nonexistent.com", "bad-target"); err == nil {
+	if _, err := goape.Extract("nonexistent.com", "bad-target"); err == nil {
 		t.Fatal("expected error for invalid Extract target")
 	}
 }

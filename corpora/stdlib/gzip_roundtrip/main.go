@@ -1,7 +1,7 @@
 package main
 import ("bytes"; "compress/gzip"; "fmt"; "io")
 func main() {
-	in := bytes.Repeat([]byte("gape-gzip-test!"), 200)
+	in := bytes.Repeat([]byte("go-ape-gzip-test!"), 200)
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	_, _ = gw.Write(in); _ = gw.Close()

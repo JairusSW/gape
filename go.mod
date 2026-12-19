@@ -1,4 +1,4 @@
-module github.com/JairusSW/gape
+module github.com/JairusSW/go-ape
 
 go 1.22
 

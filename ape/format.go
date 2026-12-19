@@ -8,7 +8,7 @@
 // Package ape packs multi-platform native executables into a single
 // Actually Portable Executable (APE) polyglot file.
 //
-// An gape APE file is simultaneously:
+// A go-ape APE file is simultaneously:
 //   - A valid native Windows PE32+ executable (when a windows/amd64 payload is included),
 //     executed directly by the Windows kernel with zero extraction or wrapper overhead.
 //   - A valid 16-bit x86 BIOS Master Boot Record (sector 0, 0x55AA) when --bios is enabled.
@@ -16,7 +16,7 @@
 //     that bootstraps a tiny shared native in-memory loader once per host and executes the
 //     matching payload directly from RAM (zero payload disk writes on macOS, Linux, FreeBSD).
 //   - A valid PKZIP archive containing all Unix payloads, embedded assets, and a JSON manifest,
-//     inspectable with standard zip tools, Go's archive/zip, and gape's zipfs package.
+//     inspectable with standard zip tools, Go's archive/zip, and go-ape's zipfs package.
 package ape
 
 import (
@@ -42,10 +42,10 @@ import (
 )
 
 const (
-	// FormatVersion identifies the gape APE container format.
-	FormatVersion = "gape-ape-v1"
+	// FormatVersion identifies the go-ape APE container format.
+	FormatVersion = "go-ape-v1"
 	// ManifestZipPath is the ZIP entry path of the embedded JSON manifest.
-	ManifestZipPath = ".gape/manifest.json"
+	ManifestZipPath = ".go-ape/manifest.json"
 )
 
 // Compression controls how Unix payloads are stored in the APE container.
@@ -121,12 +121,12 @@ type Asset struct {
 type Options struct {
 	// Compression selects zstd (default), gzip, or none for Unix payloads.
 	Compression Compression
-	// NoControlFlags disables the --assimilate and --gape-info bootstrapper flags
+	// NoControlFlags disables the --assimilate and --go-ape-info bootstrapper flags
 	// so every argument is always forwarded verbatim to the Go binary.
 	NoControlFlags bool
 	// AutoAssimilate causes the Unix bootstrapper to atomically replace the APE
 	// file in-place with the host's native executable on first run (when writable
-	// and GAPE_NO_ASSIMILATE is unset), giving 0ms native startup on subsequent
+	// and GOAPE_NO_ASSIMILATE is unset), giving 0ms native startup on subsequent
 	// invocations. Falls back transparently to normal APE execution if read-only.
 	AutoAssimilate bool
 	// NoLoader disables embedding the tiny native fast-loader (falling back to pure POSIX shell extraction).
@@ -168,7 +168,7 @@ type ManifestEntry struct {
 	SHA256               string      `json:"sha256"`
 }
 
-// Manifest is stored in .gape/manifest.json inside every gape APE executable.
+// Manifest is stored in .go-ape/manifest.json inside every go-ape APE executable.
 type Manifest struct {
 	Format         string            `json:"format"`
 	HasWindowsPE   bool              `json:"has_windows_pe"`
@@ -318,7 +318,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 				os:               winPayload.OS,
 				arch:             winPayload.Arch,
 				role:             role,
-				zipPath:          fmt.Sprintf(".gape/%s-%s%s", winPayload.OS, winPayload.Arch, ext),
+				zipPath:          fmt.Sprintf(".go-ape/%s-%s%s", winPayload.OS, winPayload.Arch, ext),
 				rawData:          winPayload.Data,
 				rawSHA256:        hex.EncodeToString(sum[:]),
 				uncompressedSize: int64(len(winPayload.Data)),
@@ -347,7 +347,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 			targetComp = CompressionGzip
 		}
 
-		zipPath := fmt.Sprintf(".gape/%s-%s", p.OS, p.Arch)
+		zipPath := fmt.Sprintf(".go-ape/%s-%s", p.OS, p.Arch)
 		switch targetComp {
 		case CompressionGzip:
 			zipPath += ".gz"
@@ -401,7 +401,7 @@ func Pack(payloads []Payload, opts Options) ([]byte, *Manifest, error) {
 
 	// Pass 1: render stub with placeholder offsets to lock down exact byte length.
 	stubSpec := stubConfig{
-		heredocTag:     "gape_" + nonce,
+		heredocTag:     "goape_" + nonce,
 		hasWindowsPE:   winPayload != nil,
 		windowsArch:    winArch,
 		enableBIOS:     enableBIOS,
@@ -779,8 +779,8 @@ func validateExtraAssets(assets []Asset) error {
 				return fmt.Errorf("ape: extra asset path %q contains invalid path segment %q", a.Path, seg)
 			}
 		}
-		if a.Path == ".gape" || strings.HasPrefix(a.Path, ".gape/") {
-			return fmt.Errorf("ape: extra asset path %q conflicts with reserved .gape/ prefix", a.Path)
+		if a.Path == ".go-ape" || strings.HasPrefix(a.Path, ".go-ape/") {
+			return fmt.Errorf("ape: extra asset path %q conflicts with reserved .go-ape/ prefix", a.Path)
 		}
 		if seen[a.Path] {
 			return fmt.Errorf("ape: duplicate extra asset path %q", a.Path)
@@ -1013,7 +1013,7 @@ func PackToFile(path string, payloads []Payload, opts Options) (*Manifest, error
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(dir, ".gape-pack-*")
+	tmp, err := os.CreateTemp(dir, ".go-ape-pack-*")
 	if err != nil {
 		return nil, err
 	}
@@ -1195,7 +1195,7 @@ func Verify(path string) (*Manifest, error) {
 	}
 	// Verify integrity (CRC32 + deflate stream) of all extra bundled assets in the PKZIP overlay.
 	for _, zf := range zr.File {
-		if zf.Name != ".gape/assets.zip" && (zf.Name == ManifestZipPath || strings.HasPrefix(zf.Name, ".gape/")) {
+		if zf.Name != ".go-ape/assets.zip" && (zf.Name == ManifestZipPath || strings.HasPrefix(zf.Name, ".go-ape/")) {
 			continue
 		}
 		rc, err := zf.Open()

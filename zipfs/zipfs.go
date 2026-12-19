@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-// Package zipfs exposes the PKZIP overlay embedded inside a running gape APE
+// Package zipfs exposes the PKZIP overlay embedded inside a running go-ape APE
 // executable as a standard io/fs.FS (matching Cosmopolitan's /zip virtual
 // filesystem).
 package zipfs
@@ -53,9 +53,9 @@ func init() {
 	}
 	// A plain POSIX shell cannot set argv[0]. The bootstrap supplies the path
 	// of the APE and the extracted executable it launched.
-	if cached := os.Getenv("GAPE_PAYLOAD"); cached != "" {
+	if cached := os.Getenv("GOAPE_PAYLOAD"); cached != "" {
 		if sameExecutablePath(cached, initExePath) || sameExecutablePath(cached, initArg0Path) {
-			if source := os.Getenv("GAPE_SOURCE"); source != "" {
+			if source := os.Getenv("GOAPE_SOURCE"); source != "" {
 				initSourcePath, _ = filepath.Abs(source)
 			}
 		}

@@ -1,5 +1,5 @@
 *.com
 *.exe
 *.out
-/gape
+/go-ape
 /dist/

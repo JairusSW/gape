@@ -15,7 +15,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/go-ape/ape"
 )
 
 func TestOpenPathReadsEmbeddedAssets(t *testing.T) {

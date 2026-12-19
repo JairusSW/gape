@@ -14,13 +14,13 @@ import (
 	"runtime"
 )
 
-// InstallBinfmt registers gape's native loader with Linux binfmt_misc.
+// InstallBinfmt registers go-ape's native loader with Linux binfmt_misc.
 // On non-Linux hosts, returns an informative error.
 func InstallBinfmt(loaderPath string) (string, error) {
-	return "", fmt.Errorf("ape: binfmt_misc is only supported on Linux (host is %s/%s); use 'gape install-loader' instead", runtime.GOOS, runtime.GOARCH)
+	return "", fmt.Errorf("ape: binfmt_misc is only supported on Linux (host is %s/%s); use 'go-ape install-loader' instead", runtime.GOOS, runtime.GOARCH)
 }
 
-// UninstallBinfmt unregisters gape's binfmt_misc handler on Linux.
+// UninstallBinfmt unregisters go-ape's binfmt_misc handler on Linux.
 func UninstallBinfmt() error {
 	return fmt.Errorf("ape: binfmt_misc is only supported on Linux (host is %s/%s)", runtime.GOOS, runtime.GOARCH)
 }

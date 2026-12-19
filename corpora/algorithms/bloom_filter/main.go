@@ -13,7 +13,7 @@ func (b *Bloom) MightHave(s string) bool {
 }
 func main() {
 	var bf Bloom
-	bf.Add("gape"); bf.Add("portable")
-	if !bf.MightHave("gape") || !bf.MightHave("portable") { panic("bloom") }
+	bf.Add("go-ape"); bf.Add("portable")
+	if !bf.MightHave("go-ape") || !bf.MightHave("portable") { panic("bloom") }
 	fmt.Println("OK: algorithms/bloom_filter")
 }

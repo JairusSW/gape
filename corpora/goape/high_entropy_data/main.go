@@ -10,5 +10,5 @@ func main() {
 	}
 	s := sha256.Sum256(buf)
 	if s[0] == 0 && s[1] == 0 && s[2] == 0 { panic("entropy") }
-	fmt.Println("OK: gape/high_entropy_data")
+	fmt.Println("OK: goape/high_entropy_data")
 }

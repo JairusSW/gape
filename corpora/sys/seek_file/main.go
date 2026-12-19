@@ -1,7 +1,7 @@
 package main
 import ("fmt"; "io"; "os"; "path/filepath")
 func main() {
-	d, _ := os.MkdirTemp("", "gape-sk-*")
+	d, _ := os.MkdirTemp("", "go-ape-sk-*")
 	defer os.RemoveAll(d)
 	p := filepath.Join(d, "f")
 	_ = os.WriteFile(p, []byte("0123456789"), 0644)

@@ -1,4 +1,4 @@
-gape Source Code Form is distributed under the Mozilla Public License,
+go-ape Source Code Form is distributed under the Mozilla Public License,
 v. 2.0 (LICENSE). Third-party portions retain the terms identified below.
 
 Authors and contributors:
@@ -28,8 +28,11 @@ published designs):
 * Cosmopolitan / Actually Portable Executable (APE) — Justine Tunney
   (https://jart.dev/ape.html, https://github.com/jart/cosmopolitan)
 
+* LZMA1 specification (public domain) — Igor Pavlov
+  (loader/third_party/lzmadec.h and ape/lzma*.go are clean-room MPL-2.0 implementations)
+
 Third-party sources and dependencies retain the licenses and provenance
 recorded alongside them. Project notices do not relicense third-party works.
 
 Source for each release is available from the matching Git tag at
-https://github.com/JairusSW/gape.
+https://github.com/JairusSW/go-ape.

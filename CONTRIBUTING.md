@@ -1,21 +1,21 @@
 # Contributing
 
-Thank you for helping with `gape`! Please keep each change small, tested, and easy to review.
+Thank you for helping with `go-ape`! Please keep each change small, tested, and easy to review.
 
 I'd recommend starting with [README.md](README.md).
 
 ## Before You Start
 
-`gape` supports Go **1.22+** and builds APE executables targeting Windows, macOS, Linux, FreeBSD, NetBSD, OpenBSD, and IBM PC BIOS across `amd64`, `arm64`, `riscv64`, and `386`. Rebuilding the native C fast-loaders in `loader/` requires `clang` (macOS) and `clang` + `lld` (freestanding Linux/FreeBSD).
+`go-ape` supports Go **1.22+** and builds APE executables targeting Windows, macOS, Linux, FreeBSD, NetBSD, OpenBSD, and IBM PC BIOS across `amd64`, `arm64`, `riscv64`, and `386`. Rebuilding the native C fast-loaders in `loader/` requires `clang` (macOS) and `clang` + `lld` (freestanding Linux/FreeBSD).
 
 ## Set Up a Checkout
 
 ```bash
-git clone https://github.com/JairusSW/gape
-cd gape
+git clone https://github.com/JairusSW/go-ape
+cd go-ape
 go vet ./...
 go test -race ./...
-go build ./cmd/gape
+go build ./cmd/go-ape
 ```
 
 To rebuild the embedded native fast-loaders after editing `loader/*.c` or `loader/*.h`:
@@ -64,4 +64,4 @@ AI tools are allowed, but you own the patch. Add a short pull-request note stati
 
 ## Source Licensing
 
-`gape` source contributions use [MPL-2.0](LICENSE). Keep the MPL-2.0 Exhibit A and SPDX header on all project source files (`.go`, `.c`, `.h`, `Makefile`), and retain existing third-party notices in `loader/third_party/` and [NOTICE](NOTICE). List your name and email in [NOTICE](NOTICE) when contributing.
+`go-ape` source contributions use [MPL-2.0](LICENSE). Keep the MPL-2.0 Exhibit A and SPDX header on all project source files (`.go`, `.c`, `.h`, `Makefile`), and retain existing third-party notices in `loader/third_party/` and [NOTICE](NOTICE). List your name and email in [NOTICE](NOTICE) when contributing.

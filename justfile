@@ -4,9 +4,9 @@ set shell := ["sh", "-cu"]
 default:
     @just --list
 
-# Build the gape CLI binary
-build out="gape":
-    go build -o {{out}} ./cmd/gape
+# Build the go-ape CLI binary
+build out="go-ape":
+    go build -o {{out}} ./cmd/go-ape
 
 # Run go vet across the repo and corpora
 vet:
@@ -17,13 +17,13 @@ vet:
 test *args:
     go test -race -v {{args}} ./...
 
-# Run the full 235-program APE corpora test suite (build, verify, execute)
+# Run the full 343-program APE corpora test suite (build, verify, execute)
 corpora *args:
-    cd corpora && go test -v -timeout 15m {{args}} .
+    cd corpora && go test -v -timeout 30m {{args}} .
 
 # Run a filtered subset of corpora programs (regex, e.g. just corpora-filter concurrency/)
 corpora-filter pattern:
-    cd corpora && CORPORA_FILTER='{{pattern}}' go test -v -timeout 15m .
+    cd corpora && CORPORA_FILTER='{{pattern}}' go test -v -timeout 30m .
 
 # List all corpus programs and total count
 corpora-list:
@@ -31,7 +31,7 @@ corpora-list:
     @echo "---"
     @echo "Total: $(find corpora -name main.go | wc -l | tr -d ' ') programs"
 
-# Rebuild all 5 embedded native C fast-loaders (requires clang, lld, lipo, codesign)
+# Rebuild all 12 embedded native C fast-loaders (requires clang, lld, lld-link, lipo, codesign)
 loaders:
     make -C loader clean all
     ls -lh ape/loaders/
@@ -45,5 +45,5 @@ ci: vet test corpora
 
 # Remove temporary build outputs
 clean:
-    rm -f gape gape.exe *.com
+    rm -f go-ape go-ape.exe *.com
     make -C loader clean

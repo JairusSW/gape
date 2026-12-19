@@ -52,30 +52,30 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 	}
 	outPath := filepath.Join(dir, "cliapp.com")
 	if err := run([]string{"build", "-o", outPath, "--targets", "windows/amd64,linux/amd64,darwin/arm64", "--asset", "data/hello.txt=" + assetPath, "--metadata", "env=ci", "."}); err != nil {
-		t.Fatalf("gape build: %v", err)
+		t.Fatalf("go-ape build: %v", err)
 	}
 	if err := run([]string{"version"}); err != nil {
-		t.Fatalf("gape version: %v", err)
+		t.Fatalf("go-ape version: %v", err)
 	}
 	if err := run([]string{"inspect", outPath}); err != nil {
-		t.Fatalf("gape inspect: %v", err)
+		t.Fatalf("go-ape inspect: %v", err)
 	}
 	if err := run([]string{"inspect", "--json", outPath}); err != nil {
-		t.Fatalf("gape inspect --json: %v", err)
+		t.Fatalf("go-ape inspect --json: %v", err)
 	}
 	if err := run([]string{"verify", outPath}); err != nil {
-		t.Fatalf("gape verify: %v", err)
+		t.Fatalf("go-ape verify: %v", err)
 	}
 	extracted := filepath.Join(dir, "extracted-win.exe")
 	if err := run([]string{"extract", outPath, "windows/amd64", "-o=" + extracted}); err != nil {
-		t.Fatalf("gape extract: %v", err)
+		t.Fatalf("go-ape extract: %v", err)
 	}
 	if info, err := os.Stat(extracted); err != nil || info.Size() == 0 {
 		t.Fatalf("extracted binary invalid: %v, %v", info, err)
 	}
 	for _, sub := range []string{"pack", "inspect", "verify", "extract", "install-loader", "install-binfmt", "uninstall-binfmt"} {
 		if err := run([]string{sub, "--help"}); err != nil {
-			t.Fatalf("gape %s --help: %v", sub, err)
+			t.Fatalf("go-ape %s --help: %v", sub, err)
 		}
 	}
 
@@ -89,13 +89,13 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 	}
 	packed := filepath.Join(dir, "packed.com")
 	if err := run([]string{"pack", "--auto-assimilate", "-o", packed, "--windows-amd64", extracted, "--target", "linux/amd64=" + linux}); err != nil {
-		t.Fatalf("gape pack: %v", err)
+		t.Fatalf("go-ape pack: %v", err)
 	}
 	if err := run([]string{"verify", packed}); err != nil {
-		t.Fatalf("gape verify packed: %v", err)
+		t.Fatalf("go-ape verify packed: %v", err)
 	}
 	if err := run([]string{"inspect", packed}); err != nil {
-		t.Fatalf("gape inspect packed: %v", err)
+		t.Fatalf("go-ape inspect packed: %v", err)
 	}
 
 	flagsOut := filepath.Join(dir, "flags.com")
@@ -120,15 +120,15 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 	}
 
 	if runtime.GOOS != "windows" {
-		// Verify gape build --auto-assimilate replaces itself in-place on first run.
+		// Verify go-ape build --auto-assimilate replaces itself in-place on first run.
 		autoPath := filepath.Join(dir, "autoapp.com")
 		hostTarget := runtime.GOOS + "/" + runtime.GOARCH
 		if err := run([]string{"build", "--auto-assimilate", "-o", autoPath, "--targets", "windows/amd64," + hostTarget, "."}); err != nil {
-			t.Fatalf("gape build --auto-assimilate: %v", err)
+			t.Fatalf("go-ape build --auto-assimilate: %v", err)
 		}
 		autoCache := filepath.Join(t.TempDir(), "autocache")
 		autoCmd1 := exec.Command("/bin/sh", autoPath, "first")
-		autoCmd1.Env = append(os.Environ(), "GAPE_CACHE_DIR="+autoCache)
+		autoCmd1.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+autoCache)
 		if out, err := autoCmd1.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "cli-ok:[first]" {
 			t.Fatalf("first auto-assimilate run: %v, out=%q", err, out)
 		}
@@ -149,7 +149,7 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		// Default compression (zstd + cross-OS delta) must run 100% in-memory on macOS (zero payload files in cache).
 		zstdCache := filepath.Join(t.TempDir(), "zstdcache")
 		cmd := exec.Command("/bin/sh", outPath, "hi")
-		cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+zstdCache)
+		cmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+zstdCache)
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "cli-ok:[hi]" {
 			t.Fatalf("run built zstd APE: %v, out=%q", err, out)
@@ -158,7 +158,7 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		if err != nil {
 			t.Fatalf("readdir zstdCache: %v", err)
 		}
-		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".gape-ldr-") {
+		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".go-ape-ldr-") {
 			var names []string
 			for _, e := range entries {
 				names = append(names, e.Name())
@@ -176,7 +176,7 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 			t.Fatal(err)
 		}
 		assimCmd := exec.Command("/bin/sh", assimCopy, "--assimilate")
-		assimCmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+zstdCache)
+		assimCmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+zstdCache)
 		if out, err := assimCmd.CombinedOutput(); err != nil {
 			t.Fatalf("--assimilate zstd APE: %v, out=%q", err, out)
 		}
@@ -185,13 +185,13 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 			t.Fatalf("run assimilated native binary: %v, out=%q", err, out)
 		}
 
-		// Verify cold --compress gzip binary succeeds even when .gape-ldr-* already exists in cacheDir.
+		// Verify cold --compress gzip binary succeeds even when .go-ape-ldr-* already exists in cacheDir.
 		gzipPath := filepath.Join(dir, "cliapp-gzip.com")
 		if err := run([]string{"build", "--compress", "gzip", "-o", gzipPath, "--targets", "darwin/arm64,linux/amd64", "."}); err != nil {
-			t.Fatalf("gape build --compress gzip: %v", err)
+			t.Fatalf("go-ape build --compress gzip: %v", err)
 		}
 		gzCmd := exec.Command("/bin/sh", gzipPath, "gz", "ok")
-		gzCmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+zstdCache)
+		gzCmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+zstdCache)
 		gzOut, err := gzCmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(gzOut)) != "cli-ok:[gz ok]" {
 			t.Fatalf("run cold gzip APE with pre-installed loader: %v, out=%q", err, gzOut)
@@ -200,11 +200,11 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		// Verify uncompressed build also runs 100% in-memory on macOS.
 		uncompPath := filepath.Join(dir, "cliapp-uncomp.com")
 		if err := run([]string{"build", "--compress", "none", "-o", uncompPath, "--targets", "darwin/arm64,linux/amd64", "."}); err != nil {
-			t.Fatalf("gape build --compress none: %v", err)
+			t.Fatalf("go-ape build --compress none: %v", err)
 		}
 		memCache := filepath.Join(t.TempDir(), "memcache")
 		memCmd := exec.Command("/bin/sh", uncompPath, "mem", "ok")
-		memCmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+memCache)
+		memCmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+memCache)
 		memOut, err := memCmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(memOut)) != "cli-ok:[mem ok]" {
 			t.Fatalf("run uncompressed APE in-memory: %v, out=%q", err, memOut)
@@ -213,7 +213,7 @@ func main() { fmt.Printf("cli-ok:%v\n", os.Args[1:]) }
 		if err != nil {
 			t.Fatalf("readdir memcache: %v", err)
 		}
-		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".gape-ldr-") {
+		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".go-ape-ldr-") {
 			var names []string
 			for _, e := range entries {
 				names = append(names, e.Name())

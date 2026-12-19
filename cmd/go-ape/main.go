@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-// Command gape compiles Go and TinyGo programs into Actually Portable Executables (APE).
+// Command go-ape compiles Go and TinyGo programs into Actually Portable Executables (APE).
 package main
 
 import (
@@ -22,13 +22,13 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/JairusSW/gape/ape"
-	"github.com/JairusSW/gape/builder"
+	"github.com/JairusSW/go-ape/ape"
+	"github.com/JairusSW/go-ape/builder"
 )
 
-const defaultVersion = "0.2.0"
+var defaultVersion = "0.1.0"
 
-func gapeVersion() string {
+func goapeVersion() string {
 	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
 		return bi.Main.Version
 	}
@@ -37,7 +37,7 @@ func gapeVersion() string {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "gape: %v\n", err)
+		fmt.Fprintf(os.Stderr, "go-ape: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -65,7 +65,7 @@ func run(args []string) error {
 	case "uninstall-binfmt":
 		return runUninstallBinfmt(args[1:])
 	case "version", "-v", "--version":
-		fmt.Printf("gape %s (%s)\n", gapeVersion(), ape.FormatVersion)
+		fmt.Printf("go-ape %s (%s)\n", goapeVersion(), ape.FormatVersion)
 		return nil
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
@@ -77,18 +77,18 @@ func run(args []string) error {
 }
 
 func printUsage(w *os.File) {
-	fmt.Fprintf(w, `gape %s — Actually Portable Executables (APE) for Go
+	fmt.Fprintf(w, `go-ape %s — Actually Portable Executables (APE) for Go
 
 Usage:
-  gape build [flags] [packages]     Compile Go/TinyGo packages into a single APE (.com) binary
-  gape pack  [flags]                Pack pre-built platform binaries into a single APE binary
-  gape inspect [--json] <file>      Display targets, sizes, and metadata of an APE binary
-  gape verify <file>                Verify PE headers, PKZIP integrity, offsets, and SHA-256 digests
-  gape extract <file> <os/arch>     Extract one native platform binary from an APE file
-  gape install-loader [dir]         Install shared native fast-loader for zero-fork cold starts
-  gape install-binfmt [path]        Register gape native loader with Linux binfmt_misc (zero /bin/sh overhead)
-  gape uninstall-binfmt             Unregister gape from Linux binfmt_misc
-  gape version                      Show gape version
+  go-ape build [flags] [packages]     Compile Go/TinyGo packages into a single APE (.com) binary
+  go-ape pack  [flags]                Pack pre-built platform binaries into a single APE binary
+  go-ape inspect [--json] <file>      Display targets, sizes, and metadata of an APE binary
+  go-ape verify <file>                Verify PE headers, PKZIP integrity, offsets, and SHA-256 digests
+  go-ape extract <file> <os/arch>     Extract one native platform binary from an APE file
+  go-ape install-loader [dir]         Install shared native fast-loader for zero-fork cold starts
+  go-ape install-binfmt [path]        Register go-ape native loader with Linux binfmt_misc (zero /bin/sh overhead)
+  go-ape uninstall-binfmt             Unregister go-ape from Linux binfmt_misc
+  go-ape version                      Show go-ape version
 
 Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trimpath are forwarded):
   -o <file>                         Output APE path (default: <package>.com)
@@ -103,15 +103,15 @@ Build flags (all standard 'go build' flags like -tags, -ldflags, -gcflags, -trim
   --tinygo                          Use TinyGo instead of standard Go
   --compress <mode>                 Payload compression: lzma (default, smallest), zstd (fastest startup), gzip, or none
   --asset <[zip=]file>              Bundle an extra file into the PKZIP overlay (repeatable; readable via zipfs)
-  --metadata <k=v>                  Attach metadata key=value to .gape/manifest.json (repeatable)
+  --metadata <k=v>                  Attach metadata key=value to .go-ape/manifest.json (repeatable)
   --no-loader                       Do not embed native fast-loader (uses portable POSIX shell extraction)
   --fast-windows                    Embed Windows PE uncompressed at offset 0 for 0ms startup (larger file)
   --keep-symbols                    Do not automatically strip debug symbols (-s -w / -no-debug)
-  --no-control-flags                Disable --assimilate and --gape-info runtime flags
+  --no-control-flags                Disable --assimilate and --go-ape-info runtime flags
   --auto-assimilate                 Replace binary in-place with native executable on first Unix run (0ms startup thereafter)
   -j, --jobs <n>                    Parallel target builds (default: auto)
   -v                                Verbose build output
-`, gapeVersion())
+`, goapeVersion())
 }
 
 func runBuild(args []string) error {
@@ -367,7 +367,7 @@ func runBuild(args []string) error {
 		return err
 	}
 	if verbose && res.Manifest != nil {
-		fmt.Fprintf(os.Stderr, "gape: built %s (%s, %d targets)\n", res.Output, humanBytes(res.Size), len(res.Manifest.Entries))
+		fmt.Fprintf(os.Stderr, "go-ape: built %s (%s, %d targets)\n", res.Output, humanBytes(res.Size), len(res.Manifest.Entries))
 	}
 	return nil
 }
@@ -732,7 +732,7 @@ func runExtract(args []string) error {
 		}
 	}
 	if file == "" || targetStr == "" {
-		return errors.New("usage: gape extract <file> <os/arch> [-o output]")
+		return errors.New("usage: go-ape extract <file> <os/arch> [-o output]")
 	}
 	t, err := ape.ParseTarget(targetStr)
 	if err != nil {
@@ -763,7 +763,7 @@ func runInstallLoader(args []string) error {
 	}
 	cacheDir := ""
 	if len(args) > 1 {
-		return errors.New("usage: gape install-loader [cache-dir]")
+		return errors.New("usage: go-ape install-loader [cache-dir]")
 	}
 	if len(args) == 1 {
 		cacheDir = args[0]
@@ -772,7 +772,7 @@ func runInstallLoader(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Installed gape fast-loader: %s\n", path)
+	fmt.Printf("Installed go-ape fast-loader: %s\n", path)
 	return nil
 }
 
@@ -783,7 +783,7 @@ func runInstallBinfmt(args []string) error {
 	}
 	loaderPath := ""
 	if len(args) > 1 {
-		return errors.New("usage: gape install-binfmt [loader-path]")
+		return errors.New("usage: go-ape install-binfmt [loader-path]")
 	}
 	if len(args) == 1 {
 		loaderPath = args[0]
@@ -792,7 +792,7 @@ func runInstallBinfmt(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Registered gape binfmt_misc loader: %s\n", path)
+	fmt.Printf("Registered go-ape binfmt_misc loader: %s\n", path)
 	return nil
 }
 
@@ -802,12 +802,12 @@ func runUninstallBinfmt(args []string) error {
 		return nil
 	}
 	if len(args) != 0 {
-		return errors.New("usage: gape uninstall-binfmt")
+		return errors.New("usage: go-ape uninstall-binfmt")
 	}
 	if err := ape.UninstallBinfmt(); err != nil {
 		return err
 	}
-	fmt.Println("Unregistered gape binfmt_misc loader")
+	fmt.Println("Unregistered go-ape binfmt_misc loader")
 	return nil
 }
 

@@ -19,12 +19,12 @@ import (
 	"sync"
 )
 
-// LoaderVersion identifies the on-disk cache filename (.gape-ldr-<version>)
-// shared across all default (LZMA / uncompressed) gape executables on a host.
-const LoaderVersion = "9l"
+// LoaderVersion identifies the on-disk cache filename (.go-ape-ldr-<version>)
+// shared across all default (LZMA / uncompressed) go-ape executables on a host.
+const LoaderVersion = "1l"
 
 // ZstdLoaderVersion identifies the on-disk cache filename for --compress=zstd executables.
-const ZstdLoaderVersion = "8z"
+const ZstdLoaderVersion = "1z"
 
 func loaderVersionForComp(comp Compression) string {
 	if comp == CompressionZstd {
@@ -34,7 +34,7 @@ func loaderVersionForComp(comp Compression) string {
 }
 
 // Embedded native fast-loaders (gzip-compressed to minimize APE overhead;
-// decompressed once per host into ~/.cache/gape/.gape-ldr-<ver>).
+// decompressed once per host into ~/.cache/go-ape/.go-ape-ldr-<ver>).
 
 //go:embed loaders/darwin_universal.bin.gz
 var darwinUniversalLoaderGZ []byte
@@ -116,35 +116,35 @@ func loaderForTargetComp(osName, arch string, comp Compression) (embeddedLoaderS
 	case "darwin":
 		if arch == "arm64" || arch == "amd64" {
 			if useZstd {
-				return embeddedLoaderSpec{zipPath: ".gape/ldr-darwin.gz", dataGZ: darwinUniversalLoaderGZ}, true
+				return embeddedLoaderSpec{zipPath: ".go-ape/ldr-darwin.gz", dataGZ: darwinUniversalLoaderGZ}, true
 			}
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-darwin.gz", dataGZ: darwinUniversalLZMALoaderGZ}, true
+			return embeddedLoaderSpec{zipPath: ".go-ape/ldr-darwin.gz", dataGZ: darwinUniversalLZMALoaderGZ}, true
 		}
 	case "linux":
 		switch arch {
 		case "amd64":
 			if useZstd {
-				return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LoaderGZ}, true
+				return embeddedLoaderSpec{zipPath: ".go-ape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LoaderGZ}, true
 			}
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LZMALoaderGZ}, true
+			return embeddedLoaderSpec{zipPath: ".go-ape/ldr-linux-amd64.gz", dataGZ: linuxAMD64LZMALoaderGZ}, true
 		case "arm64":
 			if useZstd {
-				return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-arm64.gz", dataGZ: linuxARM64LoaderGZ}, true
+				return embeddedLoaderSpec{zipPath: ".go-ape/ldr-linux-arm64.gz", dataGZ: linuxARM64LoaderGZ}, true
 			}
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-linux-arm64.gz", dataGZ: linuxARM64LZMALoaderGZ}, true
+			return embeddedLoaderSpec{zipPath: ".go-ape/ldr-linux-arm64.gz", dataGZ: linuxARM64LZMALoaderGZ}, true
 		}
 	case "freebsd":
 		switch arch {
 		case "amd64":
 			if useZstd {
-				return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LoaderGZ}, true
+				return embeddedLoaderSpec{zipPath: ".go-ape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LoaderGZ}, true
 			}
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LZMALoaderGZ}, true
+			return embeddedLoaderSpec{zipPath: ".go-ape/ldr-freebsd-amd64.gz", dataGZ: freebsdAMD64LZMALoaderGZ}, true
 		case "arm64":
 			if useZstd {
-				return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LoaderGZ}, true
+				return embeddedLoaderSpec{zipPath: ".go-ape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LoaderGZ}, true
 			}
-			return embeddedLoaderSpec{zipPath: ".gape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LZMALoaderGZ}, true
+			return embeddedLoaderSpec{zipPath: ".go-ape/ldr-freebsd-arm64.gz", dataGZ: freebsdARM64LZMALoaderGZ}, true
 		}
 	}
 	return embeddedLoaderSpec{}, false
@@ -159,7 +159,7 @@ func hasNativeLoader(osName, arch string) bool {
 	return ok
 }
 
-// HostLoaderBinary returns the decompressed native gape fast-loader executable
+// HostLoaderBinary returns the decompressed native go-ape fast-loader executable
 // for the current host OS and architecture.
 func HostLoaderBinary() ([]byte, error) {
 	spec, ok := loaderForTarget(runtime.GOOS, runtime.GOARCH)
@@ -174,29 +174,29 @@ func HostLoaderBinary() ([]byte, error) {
 	return io.ReadAll(gr)
 }
 
-// InstallHostLoader writes the native gape fast-loader for the current host
-// into cacheDir (or the default gape cache directory if cacheDir is empty),
-// enabling zero-fork, zero-disk-write cold starts for all gape binaries.
+// InstallHostLoader writes the native go-ape fast-loader for the current host
+// into cacheDir (or the default go-ape cache directory if cacheDir is empty),
+// enabling zero-fork, zero-disk-write cold starts for all go-ape binaries.
 func InstallHostLoader(cacheDir string) (string, error) {
 	raw, err := HostLoaderBinary()
 	if err != nil {
 		return "", err
 	}
 	if cacheDir == "" {
-		if env := os.Getenv("GAPE_CACHE_DIR"); env != "" {
+		if env := os.Getenv("GOAPE_CACHE_DIR"); env != "" {
 			cacheDir = env
 		} else if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
-			cacheDir = filepath.Join(xdg, "gape")
+			cacheDir = filepath.Join(xdg, "go-ape")
 		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cacheDir = filepath.Join(home, ".cache", "gape")
+			cacheDir = filepath.Join(home, ".cache", "go-ape")
 		} else {
-			cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf(".gape-%d", os.Getuid()))
+			cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf(".go-ape-%d", os.Getuid()))
 		}
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(cacheDir, ".gape-ldr-"+LoaderVersion)
+	dst := filepath.Join(cacheDir, ".go-ape-ldr-"+LoaderVersion)
 	return writeExecutableAtomically(dst, raw)
 }
 
@@ -205,7 +205,7 @@ func writeExecutableAtomically(dst string, raw []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	tmp, err := os.CreateTemp(dir, ".gape-ldr-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".go-ape-ldr-tmp-*")
 	if err != nil {
 		return "", err
 	}

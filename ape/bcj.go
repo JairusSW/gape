@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 go-ape authors and contributors
 
 package ape
 

@@ -22,7 +22,7 @@ const (
 	glzmMaxRawSize = 512 << 20
 )
 
-// lzma1EncodeRaw compresses a single chunk using gape's pure-Go optimal-DP
+// lzma1EncodeRaw compresses a single chunk using go-ape's pure-Go optimal-DP
 // hc2+hc3+hc4 LZMA1 encoder (lc=3, lp=0, pb=2).
 func lzma1EncodeRaw(chunk []byte) ([]byte, byte, error) {
 	return lzma1EncodeRawFast(chunk)

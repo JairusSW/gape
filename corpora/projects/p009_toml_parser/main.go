@@ -177,7 +177,7 @@ func ParseTOML(src string) map[string]any {
 
 func main() {
 	src := `
-title = "GAPE Config"
+title = "GOAPE Config"
 enabled = true
 ports = [8000, 8001, 8002]
 
@@ -195,7 +195,7 @@ name = "w2"
 threads = 8
 `
 	cfg := ParseTOML(src)
-	if cfg["title"] != "GAPE Config" || cfg["enabled"] != true {
+	if cfg["title"] != "GOAPE Config" || cfg["enabled"] != true {
 		panic("top-level mismatch")
 	}
 	ports := cfg["ports"].([]any)

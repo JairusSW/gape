@@ -223,7 +223,7 @@ func appendZipOverlay(buf *bytes.Buffer, baseOffset int64, prepared []preparedUn
 		if err := zw.Flush(); err != nil {
 			return err
 		}
-		const name = ".gape/assets.zip"
+		const name = ".go-ape/assets.zip"
 		localHeaderStart := buf.Len()
 		extra := makeAlignExtra(int64(localHeaderStart), len(name), zipPayloadAlign)
 		stub.assetLength = int64(archive.Len())

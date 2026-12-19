@@ -283,13 +283,13 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	}
 
 	// 4. Zero-fork fast path: resolve self path ($s) & cache dir ($c) and immediately exec
-	// the shared native fast-loader ($L = $c/.gape-ldr-1) without even forking `uname`.
+	// the shared native fast-loader ($L = $c/.go-ape-ldr-1) without even forking `uname`.
 	// Omitted for pure gzip builds so cold gzip binaries never hit exec-then-125 when a
 	// shared loader is already installed on the host.
 	b.WriteString("s=$0;case $s in */*);;*)s=$(command -v -- \"$s\" 2>/dev/null)||s=./$s;;esac\n")
-	b.WriteString("c=${GAPE_CACHE_DIR:-${XDG_CACHE_HOME:+$XDG_CACHE_HOME/gape}};c=${c:-${HOME:+$HOME/.cache/gape}}\n")
+	b.WriteString("c=${GOAPE_CACHE_DIR:-${XDG_CACHE_HOME:+$XDG_CACHE_HOME/go-ape}};c=${c:-${HOME:+$HOME/.cache/go-ape}}\n")
 	if cfg.controlFlags {
-		b.WriteString("f=${GAPE_PASSTHROUGH:+x}${1:-}\n")
+		b.WriteString("f=${GOAPE_PASSTHROUGH:+x}${1:-}\n")
 	}
 	hasUnix := false
 	allUseLoader := true
@@ -306,15 +306,15 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		ldrVer = LoaderVersion
 	}
 	if allUseLoader {
-		fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", ldrVer)
+		fmt.Fprintf(&b, "L=$c/.go-ape-ldr-%s\n", ldrVer)
 		guard := ""
 		if cfg.autoAssimilate {
-			guard = `&&{ [ "${GAPE_NO_ASSIMILATE:-}" ]||[ ! -w "$s" ];}`
+			guard = `&&{ [ "${GOAPE_NO_ASSIMILATE:-}" ]||[ ! -w "$s" ];}`
 		}
 		if cfg.controlFlags {
-			fmt.Fprintf(&b, "if [ \"$c\" ]&&[ -x \"$L\" ]%s;then case $f in --assimilate|--gape-info);;*)exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\";;esac;fi\n", guard)
+			fmt.Fprintf(&b, "if [ \"$c\" ]&&[ -x \"$L\" ]%s;then case $f in --assimilate|--go-ape-info);;*)exec \"$L\" --go-ape-run \"$s\" \"$0\" \"$c\" \"$@\";;esac;fi\n", guard)
 		} else {
-			fmt.Fprintf(&b, "[ \"$c\" ]&&[ -x \"$L\" ]%s&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n", guard)
+			fmt.Fprintf(&b, "[ \"$c\" ]&&[ -x \"$L\" ]%s&&exec \"$L\" --go-ape-run \"$s\" \"$0\" \"$c\" \"$@\"\n", guard)
 		}
 	}
 
@@ -327,7 +327,7 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	if cfg.autoAssimilate {
 		// A private hard link pins the source inode while another launch may replace
 		// the public path. Only create it for invocations that will assimilate.
-		b.WriteString("S=$s;k=$s.gape-src.$$;_u(){ rm -f -- \"$k\";}\n")
+		b.WriteString("S=$s;k=$s.go-ape-src.$$;_u(){ rm -f -- \"$k\";}\n")
 		condition := ""
 		if cfg.controlFlags {
 			condition = "[ \"x$f\" = x--assimilate ]"
@@ -335,14 +335,14 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 		if condition != "" {
 			condition += "||"
 		}
-		condition += "{ [ -z \"${GAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ];}"
+		condition += "{ [ -z \"${GOAPE_NO_ASSIMILATE:-}\" ]&&[ -w \"$s\" ];}"
 		fmt.Fprintf(&b, "%s&&{ { ln -L -- \"$s\" \"$k\"||ln -- \"$s\" \"$k\";} 2>/dev/null&&{ S=$k;trap _u 0;trap '_u;exit 130' INT;trap '_u;exit 143' TERM;};[ \"$(_d 0 2)\" = MZ ]||{ _u;exec \"$s\" \"$@\";};}\n", condition)
 	}
 	// 5. First-run / control-flag path: single `uname -sm` fork.
 	b.WriteString("um=$(uname -sm)\n")
 	if cfg.controlFlags {
 		list := stubTargetList(cfg)
-		fmt.Fprintf(&b, "[ \"x$f\" = x--gape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))
+		fmt.Fprintf(&b, "[ \"x$f\" = x--go-ape-info ]&&{ echo \"format=%s host=$um targets=%s\";exit;}\n", FormatVersion, strings.Join(list, ","))
 	}
 
 	hasDarwinAMD64 := false
@@ -445,8 +445,8 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 
 	// Ensure writable cache dir lazily.
 	b.WriteString("_m(){ [ -d \"$1\" ]||(umask 077&&mkdir -p -- \"$1\")2>/dev/null;[ -w \"$1\" ];}\n")
-	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.gape-$(id -u 2>/dev/null||echo 0);_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
-	fmt.Fprintf(&b, "L=$c/.gape-ldr-%s\n", ldrVer)
+	b.WriteString("[ \"$c\" ]&&_m \"$c\"||{ c=${TMPDIR:-/tmp}/.go-ape-$(id -u 2>/dev/null||echo 0);_m \"$c\";}||{ echo \"$0: no cache\">&2;exit 126;}\n")
+	fmt.Fprintf(&b, "L=$c/.go-ape-ldr-%s\n", ldrVer)
 
 	// Bootstrap the gzip-compressed shared native fast-loader once per host.
 	if hasAnyLoader {
@@ -455,11 +455,11 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 
 	// Optional --assimilate and/or --auto-assimilate: replace self in-place with native executable.
 	if (cfg.controlFlags || cfg.autoAssimilate) && (hasAnyLoader || hasNonZstd) {
-		b.WriteString("_a(){ a=$s.gape.$$;")
+		b.WriteString("_a(){ a=$s.go-ape.$$;")
 		if hasAnyLoader && hasNonZstd {
-			fmt.Fprintf(&b, "case $cz in 2)\"$L\" --gape-assimilate \"%s\" \"$a\";;*)_x \"$a\";;esac", source)
+			fmt.Fprintf(&b, "case $cz in 2)\"$L\" --go-ape-assimilate \"%s\" \"$a\";;*)_x \"$a\";;esac", source)
 		} else if hasAnyLoader {
-			fmt.Fprintf(&b, "\"$L\" --gape-assimilate \"%s\" \"$a\"", source)
+			fmt.Fprintf(&b, "\"$L\" --go-ape-assimilate \"%s\" \"$a\"", source)
 		} else {
 			b.WriteString("_x \"$a\"")
 		}
@@ -484,13 +484,13 @@ func renderStub(cfg stubConfig) ([]byte, error) {
 	}
 
 	if hasAnyLoader {
-		b.WriteString("[ \"$lo\" ]&&[ -x \"$L\" ]&&exec \"$L\" --gape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
+		b.WriteString("[ \"$lo\" ]&&[ -x \"$L\" ]&&exec \"$L\" --go-ape-run \"$s\" \"$0\" \"$c\" \"$@\"\n")
 	}
 
 	// Pure POSIX shell fallback (only emitted when non-Zstd targets exist).
 	if hasNonZstd {
 		b.WriteString("t=$c/p-$h/${s##*/};[ -x \"$t\" ]||{ mkdir -p -- \"${t%/*}\"&&_x \"$t.$$\"&&mv -f -- \"$t.$$\" \"$t\"||{ rm -f -- \"$t.$$\";exit 126;};}\n")
-		b.WriteString("export GAPE_SOURCE=\"$s\" GAPE_PAYLOAD=\"$t\"\n")
+		b.WriteString("export GOAPE_SOURCE=\"$s\" GOAPE_PAYLOAD=\"$t\"\n")
 		b.WriteString("[ \"${BASH_VERSION:-}${ZSH_VERSION:-}${KSH_VERSION:-}\" ]&&exec -a \"$0\" \"$t\" \"$@\";exec \"$t\" \"$@\"\n")
 	}
 	b.WriteString("exit 127\n")

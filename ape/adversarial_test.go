@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 go-ape authors and contributors
 
 package ape
 
@@ -95,7 +95,7 @@ func TestAdversarialGzipBombRejectedWithoutOOM(t *testing.T) {
 	zw.SetOffset(int64(out.Len()))
 	_ = zw.Flush()
 	localStart := out.Len()
-	fh := &zip.FileHeader{Name: ".gape/linux-amd64.gz", Method: zip.Store}
+	fh := &zip.FileHeader{Name: ".go-ape/linux-amd64.gz", Method: zip.Store}
 	w, err := zw.CreateHeader(fh)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +114,7 @@ func TestAdversarialGzipBombRejectedWithoutOOM(t *testing.T) {
 			OS:               "linux",
 			Arch:             "amd64",
 			Role:             "unix",
-			ZipPath:          ".gape/linux-amd64.gz",
+			ZipPath:          ".go-ape/linux-amd64.gz",
 			Offset:           dataOff,
 			CompressedSize:   int64(len(gzBytes)),
 			UncompressedSize: 16,
@@ -182,7 +182,7 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 			t.Fatalf("PackToFile(%s): %v", fname, err)
 		}
 		cacheDir := filepath.Join(t.TempDir(), "cache")
-		env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 		for _, arg := range []string{"!", "(", "=", "-n", "-e", "", "a b; echo pwned"} {
 			cmd := exec.Command("/bin/sh", appPath, arg, "tail")
 			cmd.Env = env
@@ -204,7 +204,7 @@ func main() { fmt.Println("ARGS:" + strings.Join(os.Args[1:], "|")) }
 		t.Fatalf("PackToFile race-auto: %v", err)
 	}
 	raceCache := filepath.Join(t.TempDir(), "race-cache")
-	raceEnv := append(os.Environ(), "GAPE_CACHE_DIR="+raceCache, "LC_ALL=C")
+	raceEnv := append(os.Environ(), "GOAPE_CACHE_DIR="+raceCache, "LC_ALL=C")
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -420,7 +420,7 @@ func TestRosetta2DarwinAMD64AssimilateOnARM64(t *testing.T) {
 		}
 		cacheDir := filepath.Join(td, "cache-"+string(comp))
 		assimilateCmd := exec.Command("/bin/sh", apePath, "--assimilate")
-		assimilateCmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+		assimilateCmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 		if out, err := assimilateCmd.CombinedOutput(); err != nil {
 			t.Fatalf("--assimilate (%s) failed: %v\n%s", comp, err, out)
 		}

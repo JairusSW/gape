@@ -166,7 +166,7 @@ func ParseYAML(src string) any {
 func main() {
 	doc := `
 # Service configuration
-name: "gape-engine"
+name: "go-ape-engine"
 port: 8080
 debug: true
 ratio: 0.75
@@ -182,7 +182,7 @@ services:
     port: 9002
 `
 	root := ParseYAML(doc).(map[string]any)
-	if root["name"] != "gape-engine" || root["port"] != 8080 || root["debug"] != true {
+	if root["name"] != "go-ape-engine" || root["port"] != 8080 || root["debug"] != true {
 		panic(fmt.Sprintf("top-level mismatch: %v", root))
 	}
 	if root["ratio"] != 0.75 {

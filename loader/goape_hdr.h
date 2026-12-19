@@ -6,9 +6,9 @@
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 /*
- * Shared header parser and freestanding memory routines for gape native fast-loaders.
+ * Shared header parser and freestanding memory routines for go-ape native fast-loaders.
  *
- * Scans the first 4 KiB of an gape APE executable for the compact fixed-width metadata line:
+ * Scans the first 4 KiB of a go-ape APE executable for the compact fixed-width metadata line:
  *   #z:<2char> <off:8x><len:8x><raw:8x><comp:1d><doff:8x><dlen:8x><draw:8x><df:1d><hash16:16s>
  *
  * Target codes:
@@ -26,32 +26,32 @@
  *   1 = zstd-compressed base payload at [doff, doff+dlen) decompressing to draw bytes
  */
 
-#ifndef GAPE_HDR_H
-#define GAPE_HDR_H
+#ifndef GOAPE_HDR_H
+#define GOAPE_HDR_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define GAPE_COMP_NONE 0
-#define GAPE_COMP_GZIP 1
-#define GAPE_COMP_ZSTD 2
-#define GAPE_COMP_LZMA 3
+#define GOAPE_COMP_NONE 0
+#define GOAPE_COMP_GZIP 1
+#define GOAPE_COMP_ZSTD 2
+#define GOAPE_COMP_LZMA 3
 
-#define GAPE_GLZM_MAGIC    0x4D5A4C47u
-#define GAPE_GLZM_HDR_SIZE 8
-#define GAPE_GLZM_ENT_SIZE 12
+#define GOAPE_GLZM_MAGIC    0x4D5A4C47u
+#define GOAPE_GLZM_HDR_SIZE 8
+#define GOAPE_GLZM_ENT_SIZE 12
 
-#define GAPE_DICT_RAW          0
-#define GAPE_DICT_ZSTD         1
-#define GAPE_FILTER_BCJ        2
-#define GAPE_FILTER_BCJ_ARM64  2
-#define GAPE_FILTER_BCJ_X86    2
-#define GAPE_FILTER_EXDIFF     4
+#define GOAPE_DICT_RAW          0
+#define GOAPE_DICT_ZSTD         1
+#define GOAPE_FILTER_BCJ        2
+#define GOAPE_FILTER_BCJ_ARM64  2
+#define GOAPE_FILTER_BCJ_X86    2
+#define GOAPE_FILTER_EXDIFF     4
 
-#define GAPE_GXDF_MAGIC        0x46445847u
-#define GAPE_GXDF_HDR_SIZE     24
+#define GOAPE_GXDF_MAGIC        0x46445847u
+#define GOAPE_GXDF_HDR_SIZE     24
 
-struct gape_entry {
+struct goape_entry {
     uint64_t off;
     uint64_t len;
     uint64_t raw;
@@ -63,11 +63,11 @@ struct gape_entry {
     char     hash[17];
 };
 
-static inline int gape_is_hex_char(char c) {
+static inline int goape_is_hex_char(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-static inline int gape_parse_hex_fixed(const char *p, size_t digits, uint64_t *out) {
+static inline int goape_parse_hex_fixed(const char *p, size_t digits, uint64_t *out) {
     uint64_t v = 0;
     for (size_t i = 0; i < digits; i++) {
         char c = p[i];
@@ -82,7 +82,7 @@ static inline int gape_parse_hex_fixed(const char *p, size_t digits, uint64_t *o
     return 0;
 }
 
-static inline int gape_streq(const char *a, const char *b) {
+static inline int goape_streq(const char *a, const char *b) {
     while (*a && *b) {
         if (*a != *b) return 0;
         a++;
@@ -91,23 +91,23 @@ static inline int gape_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static inline size_t gape_strlen(const char *s) {
+static inline size_t goape_strlen(const char *s) {
     size_t n = 0;
     while (s[n]) n++;
     return n;
 }
 
-static inline int gape_memeq(const char *a, const char *b, size_t n) {
+static inline int goape_memeq(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (a[i] != b[i]) return 0;
     }
     return 1;
 }
 
-static inline int gape_auto_assimilate(const char *hdr, size_t n) {
+static inline int goape_auto_assimilate(const char *hdr, size_t n) {
     const char marker[] = "\n#a:1\n";
     for (size_t i = 0; i + sizeof(marker) - 1 <= n; i++) {
-        if (gape_memeq(hdr + i, marker, sizeof(marker) - 1)) return 1;
+        if (goape_memeq(hdr + i, marker, sizeof(marker) - 1)) return 1;
     }
     return 0;
 }
@@ -116,12 +116,12 @@ static inline int gape_auto_assimilate(const char *hdr, size_t n) {
  * Parse a #z:<os>/<arch> metadata line for exact prefix key (e.g. "#z:linux/amd64 ").
  * Returns 0 on success, -1 if not found or malformed.
  */
-static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *key, struct gape_entry *e) {
-    size_t klen = gape_strlen(key);
+static inline int goape_parse_entry_key(const char *hdr, size_t n, const char *key, struct goape_entry *e) {
+    size_t klen = goape_strlen(key);
     const char *end = hdr + n;
     const char *p = 0;
     for (const char *cur = hdr; cur + klen <= end; cur++) {
-        if ((cur == hdr || cur[-1] == '\n') && gape_memeq(cur, key, klen)) {
+        if ((cur == hdr || cur[-1] == '\n') && goape_memeq(cur, key, klen)) {
             p = cur + klen;
             break;
         }
@@ -133,18 +133,18 @@ static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *ke
      * [25..33)=doff, [33..41)=dlen, [41..49)=draw, [49]=df, [50..66)=hash16 */
     if (p + 66 > end) return -1;
 
-    if (gape_parse_hex_fixed(p + 0,  8, &e->off)  != 0) return -1;
-    if (gape_parse_hex_fixed(p + 8,  8, &e->len)  != 0) return -1;
-    if (gape_parse_hex_fixed(p + 16, 8, &e->raw)  != 0) return -1;
+    if (goape_parse_hex_fixed(p + 0,  8, &e->off)  != 0) return -1;
+    if (goape_parse_hex_fixed(p + 8,  8, &e->len)  != 0) return -1;
+    if (goape_parse_hex_fixed(p + 16, 8, &e->raw)  != 0) return -1;
     if (p[24] < '0' || p[24] > '9') return -1;
     e->comp = p[24] - '0';
-    if (gape_parse_hex_fixed(p + 25, 8, &e->doff) != 0) return -1;
-    if (gape_parse_hex_fixed(p + 33, 8, &e->dlen) != 0) return -1;
-    if (gape_parse_hex_fixed(p + 41, 8, &e->draw) != 0) return -1;
+    if (goape_parse_hex_fixed(p + 25, 8, &e->doff) != 0) return -1;
+    if (goape_parse_hex_fixed(p + 33, 8, &e->dlen) != 0) return -1;
+    if (goape_parse_hex_fixed(p + 41, 8, &e->draw) != 0) return -1;
     if (p[49] < '0' || p[49] > '9') return -1;
     e->dflags = p[49] - '0';
     for (int i = 0; i < 16; i++) {
-        if (!gape_is_hex_char(p[50 + i])) return -1;
+        if (!goape_is_hex_char(p[50 + i])) return -1;
         e->hash[i] = p[50 + i];
     }
     e->hash[16] = '\0';
@@ -157,28 +157,28 @@ static inline int gape_parse_entry_key(const char *hdr, size_t n, const char *ke
  * or windows/amd64 -> linux/amd64 -> darwin/amd64) with zero extra header bytes.
  * Returns 1 if found, 0 otherwise.
  */
-static inline int gape_find_entry_by_off(
-    const char *hdr, size_t n, uint64_t target_off, struct gape_entry *out
+static inline int goape_find_entry_by_off(
+    const char *hdr, size_t n, uint64_t target_off, struct goape_entry *out
 ) {
     const char *end = hdr + n;
     for (const char *cur = hdr; cur + 72 <= end; cur++) {
         if ((cur == hdr || cur[-1] == '\n') && cur[0] == '#' && cur[1] == 'z' && cur[2] == ':' && cur[5] == ' ') {
             const char *p = cur + 6;
             uint64_t off = 0;
-            if (gape_parse_hex_fixed(p + 0, 8, &off) != 0 || off != target_off) continue;
-            if (gape_parse_hex_fixed(p + 8,  8, &out->len)  != 0) continue;
-            if (gape_parse_hex_fixed(p + 16, 8, &out->raw)  != 0) continue;
+            if (goape_parse_hex_fixed(p + 0, 8, &off) != 0 || off != target_off) continue;
+            if (goape_parse_hex_fixed(p + 8,  8, &out->len)  != 0) continue;
+            if (goape_parse_hex_fixed(p + 16, 8, &out->raw)  != 0) continue;
             if (p[24] < '0' || p[24] > '9') continue;
             out->off  = off;
             out->comp = p[24] - '0';
-            if (gape_parse_hex_fixed(p + 25, 8, &out->doff) != 0) continue;
-            if (gape_parse_hex_fixed(p + 33, 8, &out->dlen) != 0) continue;
-            if (gape_parse_hex_fixed(p + 41, 8, &out->draw) != 0) continue;
+            if (goape_parse_hex_fixed(p + 25, 8, &out->doff) != 0) continue;
+            if (goape_parse_hex_fixed(p + 33, 8, &out->dlen) != 0) continue;
+            if (goape_parse_hex_fixed(p + 41, 8, &out->draw) != 0) continue;
             if (p[49] < '0' || p[49] > '9') continue;
             out->dflags = p[49] - '0';
             int ok = 1;
             for (int i = 0; i < 16; i++) {
-                if (!gape_is_hex_char(p[50 + i])) { ok = 0; break; }
+                if (!goape_is_hex_char(p[50 + i])) { ok = 0; break; }
                 out->hash[i] = p[50 + i];
             }
             if (!ok) continue;
@@ -189,7 +189,7 @@ static inline int gape_find_entry_by_off(
     return 0;
 }
 
-static inline void gape_bcj_arm64_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+static inline void goape_bcj_arm64_decode_at(uint8_t *buf, size_t len, size_t base_off) {
     size_t n = len & ~(size_t)3;
     for (size_t i = 0; i < n; i += 4) {
         size_t pos = base_off + i;
@@ -211,11 +211,11 @@ static inline void gape_bcj_arm64_decode_at(uint8_t *buf, size_t len, size_t bas
     }
 }
 
-static inline int gape_x86_test_msbyte(uint8_t b) {
+static inline int goape_x86_test_msbyte(uint8_t b) {
     return b == 0x00 || b == 0xFF;
 }
 
-static inline void gape_bcj_x86_rip_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+static inline void goape_bcj_x86_rip_decode_at(uint8_t *buf, size_t len, size_t base_off) {
     size_t i = 0;
     while (i < len) {
         uint8_t b0 = buf[i];
@@ -278,9 +278,9 @@ static inline void gape_bcj_x86_rip_decode_at(uint8_t *buf, size_t len, size_t b
     }
 }
 
-static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+static inline void goape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_off) {
     if (len < 5) return;
-    gape_bcj_x86_rip_decode_at(buf, len, base_off);
+    goape_bcj_x86_rip_decode_at(buf, len, base_off);
     static const uint8_t mask_to_bit[8] = {0, 1, 2, 2, 3, 3, 3, 3};
     static const uint8_t mask_to_allowed[8] = {1, 1, 1, 0, 1, 0, 0, 0};
     uint32_t prev_mask = 0;
@@ -299,7 +299,7 @@ static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_
             prev_mask = (prev_mask << (diff - 1)) & 7;
             if (prev_mask != 0) {
                 if (!mask_to_allowed[prev_mask] ||
-                    gape_x86_test_msbyte(buf[i + 4 - mask_to_bit[prev_mask]])) {
+                    goape_x86_test_msbyte(buf[i + 4 - mask_to_bit[prev_mask]])) {
                     prev_pos = i;
                     prev_mask = (prev_mask << 1) | 1;
                     i++;
@@ -308,7 +308,7 @@ static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_
             }
         }
         prev_pos = i;
-        if (gape_x86_test_msbyte(buf[i + 4])) {
+        if (goape_x86_test_msbyte(buf[i + 4])) {
             uint32_t src = ((uint32_t)buf[i + 4] << 24) |
                            ((uint32_t)buf[i + 3] << 16) |
                            ((uint32_t)buf[i + 2] << 8)  |
@@ -319,7 +319,7 @@ static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_
                 if (prev_mask == 0) break;
                 uint32_t idx = mask_to_bit[prev_mask] * 8;
                 uint8_t b = (uint8_t)(dest >> (24 - idx));
-                if (!gape_x86_test_msbyte(b)) break;
+                if (!goape_x86_test_msbyte(b)) break;
                 src = dest ^ (((uint32_t)1 << (32 - idx)) - 1);
             }
             buf[i + 4] = (uint8_t)(~(((dest >> 24) & 1) - 1));
@@ -334,42 +334,42 @@ static inline void gape_bcj_x86_decode_at(uint8_t *buf, size_t len, size_t base_
     }
 }
 
-#define GAPE_BCJ_NONE  0
-#define GAPE_BCJ_HOST  1
-#define GAPE_BCJ_X86   2
-#define GAPE_BCJ_ARM64 3
+#define GOAPE_BCJ_NONE  0
+#define GOAPE_BCJ_HOST  1
+#define GOAPE_BCJ_X86   2
+#define GOAPE_BCJ_ARM64 3
 
-static inline void gape_bcj_decode_isa_at(uint8_t *buf, size_t len, size_t base_off, int bcj_kind) {
-    if (bcj_kind == GAPE_BCJ_X86) {
-        gape_bcj_x86_decode_at(buf, len, base_off);
-    } else if (bcj_kind == GAPE_BCJ_ARM64) {
-        gape_bcj_arm64_decode_at(buf, len, base_off);
-    } else if (bcj_kind == GAPE_BCJ_HOST) {
+static inline void goape_bcj_decode_isa_at(uint8_t *buf, size_t len, size_t base_off, int bcj_kind) {
+    if (bcj_kind == GOAPE_BCJ_X86) {
+        goape_bcj_x86_decode_at(buf, len, base_off);
+    } else if (bcj_kind == GOAPE_BCJ_ARM64) {
+        goape_bcj_arm64_decode_at(buf, len, base_off);
+    } else if (bcj_kind == GOAPE_BCJ_HOST) {
 #if defined(__aarch64__) || defined(__arm64__)
-        gape_bcj_arm64_decode_at(buf, len, base_off);
+        goape_bcj_arm64_decode_at(buf, len, base_off);
 #elif defined(__x86_64__) || defined(_M_X64)
-        gape_bcj_x86_decode_at(buf, len, base_off);
+        goape_bcj_x86_decode_at(buf, len, base_off);
 #else
         (void)buf; (void)len; (void)base_off;
 #endif
     }
 }
 
-static inline void gape_bcj_decode_at(uint8_t *buf, size_t len, size_t base_off) {
-    gape_bcj_decode_isa_at(buf, len, base_off, GAPE_BCJ_HOST);
+static inline void goape_bcj_decode_at(uint8_t *buf, size_t len, size_t base_off) {
+    goape_bcj_decode_isa_at(buf, len, base_off, GOAPE_BCJ_HOST);
 }
 
-static inline void gape_bcj_decode_chunked_isa(uint8_t *buf, size_t len, int bcj_kind) {
-    if (bcj_kind == GAPE_BCJ_NONE || len == 0) return;
+static inline void goape_bcj_decode_chunked_isa(uint8_t *buf, size_t len, int bcj_kind) {
+    if (bcj_kind == GOAPE_BCJ_NONE || len == 0) return;
     size_t chunk = (len < (512u << 10)) ? len : (((len + 3) / 4 + 4095) & ~(size_t)4095);
     for (size_t off = 0; off < len; off += chunk) {
         size_t clen = (len - off < chunk) ? (len - off) : chunk;
-        gape_bcj_decode_isa_at(buf + off, clen, off, bcj_kind);
+        goape_bcj_decode_isa_at(buf + off, clen, off, bcj_kind);
     }
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
-static inline void gape_flush_icache_arm64(void *start, size_t len) {
+static inline void goape_flush_icache_arm64(void *start, size_t len) {
     if (!start || len == 0) return;
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -393,35 +393,35 @@ static inline void gape_flush_icache_arm64(void *start, size_t len) {
 }
 #endif
 
-static inline uint32_t gape_rd32_le(const uint8_t *p) {
+static inline uint32_t goape_rd32_le(const uint8_t *p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     return v;
 }
 
-static inline int gape_exdiff_apply_chunk(
+static inline int goape_exdiff_apply_chunk(
     uint8_t *out, size_t total_out_len,
     const uint8_t *old, size_t old_len,
     const uint8_t *chunk, size_t chunk_len,
     int bcj_kind, size_t *out_written
 ) {
-    if (chunk_len < GAPE_GXDF_HDR_SIZE) return -1;
-    uint32_t magic    = gape_rd32_le(chunk + 0);
-    uint32_t out_off  = gape_rd32_le(chunk + 4);
-    uint32_t out_len  = gape_rd32_le(chunk + 8);
-    uint32_t ctrl_cnt = gape_rd32_le(chunk + 12);
-    uint32_t diff_len = gape_rd32_le(chunk + 16);
-    uint32_t ext_len  = gape_rd32_le(chunk + 20);
-    if (magic != GAPE_GXDF_MAGIC) return -1;
+    if (chunk_len < GOAPE_GXDF_HDR_SIZE) return -1;
+    uint32_t magic    = goape_rd32_le(chunk + 0);
+    uint32_t out_off  = goape_rd32_le(chunk + 4);
+    uint32_t out_len  = goape_rd32_le(chunk + 8);
+    uint32_t ctrl_cnt = goape_rd32_le(chunk + 12);
+    uint32_t diff_len = goape_rd32_le(chunk + 16);
+    uint32_t ext_len  = goape_rd32_le(chunk + 20);
+    if (magic != GOAPE_GXDF_MAGIC) return -1;
     if ((uint64_t)out_off > total_out_len || (uint64_t)out_len > total_out_len - (uint64_t)out_off) return -1;
     uint64_t ctrl_bytes = (uint64_t)ctrl_cnt * 12ULL;
-    uint64_t need = (uint64_t)GAPE_GXDF_HDR_SIZE + ctrl_bytes + (uint64_t)diff_len + (uint64_t)ext_len;
+    uint64_t need = (uint64_t)GOAPE_GXDF_HDR_SIZE + ctrl_bytes + (uint64_t)diff_len + (uint64_t)ext_len;
     if (need > chunk_len) return -1;
 
-    const uint8_t *add_arr  = chunk + GAPE_GXDF_HDR_SIZE;
+    const uint8_t *add_arr  = chunk + GOAPE_GXDF_HDR_SIZE;
     const uint8_t *ext_arr  = add_arr + (size_t)ctrl_cnt * 4;
     const uint8_t *seek_arr = ext_arr + (size_t)ctrl_cnt * 4;
-    const uint8_t *diff     = chunk + GAPE_GXDF_HDR_SIZE + (size_t)ctrl_bytes;
+    const uint8_t *diff     = chunk + GOAPE_GXDF_HDR_SIZE + (size_t)ctrl_bytes;
     const uint8_t *extra    = diff + diff_len;
 
     uint8_t *dst = out + out_off;
@@ -429,9 +429,9 @@ static inline int gape_exdiff_apply_chunk(
     int64_t old_pos = 0;
 
     for (uint32_t i = 0; i < ctrl_cnt; i++) {
-        uint32_t add_l  = gape_rd32_le(add_arr + (size_t)i * 4);
-        uint32_t ext_l  = gape_rd32_le(ext_arr + (size_t)i * 4);
-        int32_t  seek_d = (int32_t)gape_rd32_le(seek_arr + (size_t)i * 4);
+        uint32_t add_l  = goape_rd32_le(add_arr + (size_t)i * 4);
+        uint32_t ext_l  = goape_rd32_le(ext_arr + (size_t)i * 4);
+        int32_t  seek_d = (int32_t)goape_rd32_le(seek_arr + (size_t)i * 4);
 
         if (add_l > out_len - dst_pos || add_l > diff_len - d_pos) return -1;
         if (add_l > 0) {
@@ -462,14 +462,14 @@ static inline int gape_exdiff_apply_chunk(
         old_pos += (int64_t)seek_d;
     }
     if (dst_pos != out_len) return -1;
-    if (bcj_kind != GAPE_BCJ_NONE) {
-        gape_bcj_decode_isa_at(dst, out_len, out_off, bcj_kind);
+    if (bcj_kind != GOAPE_BCJ_NONE) {
+        goape_bcj_decode_isa_at(dst, out_len, out_off, bcj_kind);
     }
     if (out_written) *out_written = out_len;
     return 0;
 }
 
-static inline int gape_exdiff_apply_stream(
+static inline int goape_exdiff_apply_stream(
     uint8_t *out, size_t total_out_len,
     const uint8_t *old, size_t old_len,
     const uint8_t *stream, size_t stream_len,
@@ -477,16 +477,16 @@ static inline int gape_exdiff_apply_stream(
 ) {
     size_t pos = 0, total_written = 0;
     while (pos < stream_len) {
-        if (stream_len - pos < GAPE_GXDF_HDR_SIZE) return -1;
-        uint32_t out_off  = gape_rd32_le(stream + pos + 4);
-        uint32_t ctrl_cnt = gape_rd32_le(stream + pos + 12);
-        uint32_t diff_len = gape_rd32_le(stream + pos + 16);
-        uint32_t ext_len  = gape_rd32_le(stream + pos + 20);
+        if (stream_len - pos < GOAPE_GXDF_HDR_SIZE) return -1;
+        uint32_t out_off  = goape_rd32_le(stream + pos + 4);
+        uint32_t ctrl_cnt = goape_rd32_le(stream + pos + 12);
+        uint32_t diff_len = goape_rd32_le(stream + pos + 16);
+        uint32_t ext_len  = goape_rd32_le(stream + pos + 20);
         if ((size_t)out_off != total_written) return -1;
-        uint64_t csz = (uint64_t)GAPE_GXDF_HDR_SIZE + (uint64_t)ctrl_cnt * 12ULL + (uint64_t)diff_len + (uint64_t)ext_len;
+        uint64_t csz = (uint64_t)GOAPE_GXDF_HDR_SIZE + (uint64_t)ctrl_cnt * 12ULL + (uint64_t)diff_len + (uint64_t)ext_len;
         if (csz > stream_len - pos) return -1;
         size_t w = 0;
-        if (gape_exdiff_apply_chunk(out, total_out_len, old, old_len, stream + pos, (size_t)csz, bcj_kind, &w) != 0) {
+        if (goape_exdiff_apply_chunk(out, total_out_len, old, old_len, stream + pos, (size_t)csz, bcj_kind, &w) != 0) {
             return -1;
         }
         total_written += w;
@@ -495,34 +495,34 @@ static inline int gape_exdiff_apply_stream(
     return (total_written == total_out_len) ? 0 : -1;
 }
 
-#ifdef GAPE_FREESTANDING_MEM
-typedef uint32_t __attribute__((aligned(1))) gape_u32_ua;
-typedef uint64_t __attribute__((aligned(1))) gape_u64_ua;
+#ifdef GOAPE_FREESTANDING_MEM
+typedef uint32_t __attribute__((aligned(1))) goape_u32_ua;
+typedef uint64_t __attribute__((aligned(1))) goape_u64_ua;
 
 #if defined(__x86_64__) && defined(__SSE2__)
 #include <emmintrin.h>
-#define GAPE_SIMD_SSE2 1
-typedef __m128i gape_v128;
-static inline gape_v128 gape_vload(const void *p) { return _mm_loadu_si128((const __m128i *)p); }
-static inline void gape_vstore(void *p, gape_v128 v) { _mm_storeu_si128((__m128i *)p, v); }
-static inline gape_v128 gape_vsplat8(uint8_t b) { return _mm_set1_epi8((char)b); }
+#define GOAPE_SIMD_SSE2 1
+typedef __m128i goape_v128;
+static inline goape_v128 goape_vload(const void *p) { return _mm_loadu_si128((const __m128i *)p); }
+static inline void goape_vstore(void *p, goape_v128 v) { _mm_storeu_si128((__m128i *)p, v); }
+static inline goape_v128 goape_vsplat8(uint8_t b) { return _mm_set1_epi8((char)b); }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
-#define GAPE_SIMD_NEON 1
-typedef uint8x16_t gape_v128;
-static inline gape_v128 gape_vload(const void *p) { return vld1q_u8((const uint8_t *)p); }
-static inline void gape_vstore(void *p, gape_v128 v) { vst1q_u8((uint8_t *)p, v); }
-static inline gape_v128 gape_vsplat8(uint8_t b) { return vdupq_n_u8(b); }
+#define GOAPE_SIMD_NEON 1
+typedef uint8x16_t goape_v128;
+static inline goape_v128 goape_vload(const void *p) { return vld1q_u8((const uint8_t *)p); }
+static inline void goape_vstore(void *p, goape_v128 v) { vst1q_u8((uint8_t *)p, v); }
+static inline goape_v128 goape_vsplat8(uint8_t b) { return vdupq_n_u8(b); }
 #endif
 
 #if defined(__clang__)
-#define GAPE_NO_BUILTIN_MEM __attribute__((no_builtin("memcpy", "memmove", "memset")))
+#define GOAPE_NO_BUILTIN_MEM __attribute__((no_builtin("memcpy", "memmove", "memset")))
 #else
-#define GAPE_NO_BUILTIN_MEM
+#define GOAPE_NO_BUILTIN_MEM
 #endif
 
 /* Branchless overlapping SWAR + 4x128-bit SIMD memcpy/memmove/memset for freestanding loaders. */
-GAPE_NO_BUILTIN_MEM
+GOAPE_NO_BUILTIN_MEM
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -534,49 +534,49 @@ void *memcpy(void *dst, const void *src, size_t n) {
         return dst;
     }
     if (n <= 8) {
-        *(gape_u32_ua *)d = *(const gape_u32_ua *)s;
-        *(gape_u32_ua *)(d + n - 4) = *(const gape_u32_ua *)(s + n - 4);
+        *(goape_u32_ua *)d = *(const goape_u32_ua *)s;
+        *(goape_u32_ua *)(d + n - 4) = *(const goape_u32_ua *)(s + n - 4);
         return dst;
     }
     if (n <= 16) {
-        *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
-        *(gape_u64_ua *)(d + n - 8) = *(const gape_u64_ua *)(s + n - 8);
+        *(goape_u64_ua *)d = *(const goape_u64_ua *)s;
+        *(goape_u64_ua *)(d + n - 8) = *(const goape_u64_ua *)(s + n - 8);
         return dst;
     }
-#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
+#if defined(GOAPE_SIMD_SSE2) || defined(GOAPE_SIMD_NEON)
     if (n <= 32) {
-        gape_v128 v0 = gape_vload(s);
-        gape_v128 v1 = gape_vload(s + n - 16);
-        gape_vstore(d, v0);
-        gape_vstore(d + n - 16, v1);
+        goape_v128 v0 = goape_vload(s);
+        goape_v128 v1 = goape_vload(s + n - 16);
+        goape_vstore(d, v0);
+        goape_vstore(d + n - 16, v1);
         return dst;
     }
     uint8_t *dend = d + n;
     const uint8_t *send = s + n;
     while (n >= 64) {
-        gape_v128 v0 = gape_vload(s);
-        gape_v128 v1 = gape_vload(s + 16);
-        gape_v128 v2 = gape_vload(s + 32);
-        gape_v128 v3 = gape_vload(s + 48);
-        gape_vstore(d, v0);
-        gape_vstore(d + 16, v1);
-        gape_vstore(d + 32, v2);
-        gape_vstore(d + 48, v3);
+        goape_v128 v0 = goape_vload(s);
+        goape_v128 v1 = goape_vload(s + 16);
+        goape_v128 v2 = goape_vload(s + 32);
+        goape_v128 v3 = goape_vload(s + 48);
+        goape_vstore(d, v0);
+        goape_vstore(d + 16, v1);
+        goape_vstore(d + 32, v2);
+        goape_vstore(d + 48, v3);
         d += 64;
         s += 64;
         n -= 64;
     }
     while (n >= 16) {
-        gape_vstore(d, gape_vload(s));
+        goape_vstore(d, goape_vload(s));
         d += 16;
         s += 16;
         n -= 16;
     }
-    gape_vstore(dend - 16, gape_vload(send - 16));
+    goape_vstore(dend - 16, goape_vload(send - 16));
     return dst;
 #else
     while (n >= 8) {
-        *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
+        *(goape_u64_ua *)d = *(const goape_u64_ua *)s;
         d += 8;
         s += 8;
         n -= 8;
@@ -586,7 +586,7 @@ void *memcpy(void *dst, const void *src, size_t n) {
 #endif
 }
 
-GAPE_NO_BUILTIN_MEM
+GOAPE_NO_BUILTIN_MEM
 void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -599,81 +599,81 @@ void *memmove(void *dst, const void *src, size_t n) {
         return dst;
     }
     if (n <= 8) {
-        uint32_t a = *(const gape_u32_ua *)s;
-        uint32_t b = *(const gape_u32_ua *)(s + n - 4);
-        *(gape_u32_ua *)d = a;
-        *(gape_u32_ua *)(d + n - 4) = b;
+        uint32_t a = *(const goape_u32_ua *)s;
+        uint32_t b = *(const goape_u32_ua *)(s + n - 4);
+        *(goape_u32_ua *)d = a;
+        *(goape_u32_ua *)(d + n - 4) = b;
         return dst;
     }
     if (n <= 16) {
-        uint64_t a = *(const gape_u64_ua *)s;
-        uint64_t b = *(const gape_u64_ua *)(s + n - 8);
-        *(gape_u64_ua *)d = a;
-        *(gape_u64_ua *)(d + n - 8) = b;
+        uint64_t a = *(const goape_u64_ua *)s;
+        uint64_t b = *(const goape_u64_ua *)(s + n - 8);
+        *(goape_u64_ua *)d = a;
+        *(goape_u64_ua *)(d + n - 8) = b;
         return dst;
     }
-#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
+#if defined(GOAPE_SIMD_SSE2) || defined(GOAPE_SIMD_NEON)
     if (n <= 32) {
-        gape_v128 v0 = gape_vload(s);
-        gape_v128 v1 = gape_vload(s + n - 16);
-        gape_vstore(d, v0);
-        gape_vstore(d + n - 16, v1);
+        goape_v128 v0 = goape_vload(s);
+        goape_v128 v1 = goape_vload(s + n - 16);
+        goape_vstore(d, v0);
+        goape_vstore(d + n - 16, v1);
         return dst;
     }
     if ((uintptr_t)d - (uintptr_t)s >= n) {
         uint8_t *dend = d + n;
-        gape_v128 tail = gape_vload(s + n - 16);
+        goape_v128 tail = goape_vload(s + n - 16);
         while (n >= 64) {
-            gape_v128 v0 = gape_vload(s);
-            gape_v128 v1 = gape_vload(s + 16);
-            gape_v128 v2 = gape_vload(s + 32);
-            gape_v128 v3 = gape_vload(s + 48);
-            gape_vstore(d, v0);
-            gape_vstore(d + 16, v1);
-            gape_vstore(d + 32, v2);
-            gape_vstore(d + 48, v3);
+            goape_v128 v0 = goape_vload(s);
+            goape_v128 v1 = goape_vload(s + 16);
+            goape_v128 v2 = goape_vload(s + 32);
+            goape_v128 v3 = goape_vload(s + 48);
+            goape_vstore(d, v0);
+            goape_vstore(d + 16, v1);
+            goape_vstore(d + 32, v2);
+            goape_vstore(d + 48, v3);
             d += 64;
             s += 64;
             n -= 64;
         }
         while (n >= 16) {
-            gape_vstore(d, gape_vload(s));
+            goape_vstore(d, goape_vload(s));
             d += 16;
             s += 16;
             n -= 16;
         }
-        gape_vstore(dend - 16, tail);
+        goape_vstore(dend - 16, tail);
         return dst;
     }
     uint8_t *dstart = d;
-    gape_v128 head = gape_vload(s);
+    goape_v128 head = goape_vload(s);
     d += n;
     s += n;
     while (n >= 64) {
         d -= 64;
         s -= 64;
-        gape_v128 v3 = gape_vload(s + 48);
-        gape_v128 v2 = gape_vload(s + 32);
-        gape_v128 v1 = gape_vload(s + 16);
-        gape_v128 v0 = gape_vload(s);
-        gape_vstore(d + 48, v3);
-        gape_vstore(d + 32, v2);
-        gape_vstore(d + 16, v1);
-        gape_vstore(d, v0);
+        goape_v128 v3 = goape_vload(s + 48);
+        goape_v128 v2 = goape_vload(s + 32);
+        goape_v128 v1 = goape_vload(s + 16);
+        goape_v128 v0 = goape_vload(s);
+        goape_vstore(d + 48, v3);
+        goape_vstore(d + 32, v2);
+        goape_vstore(d + 16, v1);
+        goape_vstore(d, v0);
         n -= 64;
     }
     while (n >= 16) {
         d -= 16;
         s -= 16;
-        gape_vstore(d, gape_vload(s));
+        goape_vstore(d, goape_vload(s));
         n -= 16;
     }
-    gape_vstore(dstart, head);
+    goape_vstore(dstart, head);
     return dst;
 #else
     if (d < s) {
         while (n >= 8) {
-            *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
+            *(goape_u64_ua *)d = *(const goape_u64_ua *)s;
             d += 8;
             s += 8;
             n -= 8;
@@ -685,7 +685,7 @@ void *memmove(void *dst, const void *src, size_t n) {
         while (n >= 8) {
             d -= 8;
             s -= 8;
-            *(gape_u64_ua *)d = *(const gape_u64_ua *)s;
+            *(goape_u64_ua *)d = *(const goape_u64_ua *)s;
             n -= 8;
         }
         while (n--) *--d = *--s;
@@ -694,7 +694,7 @@ void *memmove(void *dst, const void *src, size_t n) {
 #endif
 }
 
-GAPE_NO_BUILTIN_MEM
+GOAPE_NO_BUILTIN_MEM
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;
@@ -707,41 +707,41 @@ void *memset(void *dst, int c, size_t n) {
     }
     uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
     if (n <= 8) {
-        *(gape_u32_ua *)d = (uint32_t)w;
-        *(gape_u32_ua *)(d + n - 4) = (uint32_t)w;
+        *(goape_u32_ua *)d = (uint32_t)w;
+        *(goape_u32_ua *)(d + n - 4) = (uint32_t)w;
         return dst;
     }
     if (n <= 16) {
-        *(gape_u64_ua *)d = w;
-        *(gape_u64_ua *)(d + n - 8) = w;
+        *(goape_u64_ua *)d = w;
+        *(goape_u64_ua *)(d + n - 8) = w;
         return dst;
     }
-#if defined(GAPE_SIMD_SSE2) || defined(GAPE_SIMD_NEON)
-    gape_v128 v = gape_vsplat8(b);
+#if defined(GOAPE_SIMD_SSE2) || defined(GOAPE_SIMD_NEON)
+    goape_v128 v = goape_vsplat8(b);
     if (n <= 32) {
-        gape_vstore(d, v);
-        gape_vstore(d + n - 16, v);
+        goape_vstore(d, v);
+        goape_vstore(d + n - 16, v);
         return dst;
     }
     uint8_t *dend = d + n;
     while (n >= 64) {
-        gape_vstore(d, v);
-        gape_vstore(d + 16, v);
-        gape_vstore(d + 32, v);
-        gape_vstore(d + 48, v);
+        goape_vstore(d, v);
+        goape_vstore(d + 16, v);
+        goape_vstore(d + 32, v);
+        goape_vstore(d + 48, v);
         d += 64;
         n -= 64;
     }
     while (n >= 16) {
-        gape_vstore(d, v);
+        goape_vstore(d, v);
         d += 16;
         n -= 16;
     }
-    gape_vstore(dend - 16, v);
+    goape_vstore(dend - 16, v);
     return dst;
 #else
     while (n >= 8) {
-        *(gape_u64_ua *)d = w;
+        *(goape_u64_ua *)d = w;
         d += 8;
         n -= 8;
     }
@@ -755,4 +755,4 @@ void *calloc(size_t a, size_t b) { (void)a; (void)b; return 0; }
 void free(void *p) { (void)p; }
 #endif
 
-#endif /* GAPE_HDR_H */
+#endif /* GOAPE_HDR_H */

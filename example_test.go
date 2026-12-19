@@ -5,21 +5,21 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
-package gape_test
+package goape_test
 
 import (
 	"context"
 	"fmt"
 	"io/fs"
 
-	"github.com/JairusSW/gape"
+	"github.com/JairusSW/go-ape"
 )
 
 func ExampleBuild() {
-	res, err := gape.Build(context.Background(), "./cmd/myapp", "myapp.com",
-		gape.WithOS("windows,darwin,linux,freebsd,bios"),
-		gape.WithArch("amd64,arm64"),
-		gape.WithAsset("assets/banner.txt", []byte("hello")),
+	res, err := goape.Build(context.Background(), "./cmd/myapp", "myapp.com",
+		goape.WithOS("windows,darwin,linux,freebsd,bios"),
+		goape.WithArch("amd64,arm64"),
+		goape.WithAsset("assets/banner.txt", []byte("hello")),
 	)
 	if err != nil {
 		panic(err)
@@ -28,7 +28,7 @@ func ExampleBuild() {
 }
 
 func ExampleOpenZip() {
-	zfs, err := gape.OpenZip()
+	zfs, err := goape.OpenZip()
 	if err != nil {
 		panic(err)
 	}

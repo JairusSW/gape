@@ -1,7 +1,7 @@
 package main
 import ("fmt"; "os"; "path/filepath")
 func main() {
-	d, err := os.MkdirTemp("", "gape-c-*")
+	d, err := os.MkdirTemp("", "go-ape-c-*")
 	if err != nil { panic(err) }
 	defer os.RemoveAll(d)
 	p := filepath.Join(d, "f.txt")

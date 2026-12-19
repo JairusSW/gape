@@ -13,10 +13,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/go-ape/ape"
 )
 
-// AllOSes lists all seven operating systems / bare-metal targets supported by gape
+// AllOSes lists all seven operating systems / bare-metal targets supported by go-ape
 // (matching Cosmopolitan APE's OS support vector).
 var AllOSes = []string{
 	"windows",
@@ -28,13 +28,13 @@ var AllOSes = []string{
 	"bios",
 }
 
-// DefaultOSes lists the default operating systems included by `gape build`.
+// DefaultOSes lists the default operating systems included by `go-ape build`.
 var DefaultOSes = []string{"windows", "darwin", "linux"}
 
-// DefaultArches lists the default CPU architectures included by `gape build`.
+// DefaultArches lists the default CPU architectures included by `go-ape build`.
 var DefaultArches = []string{"amd64", "arm64"}
 
-// AllArches lists all CPU architectures supported by gape.
+// AllArches lists all CPU architectures supported by go-ape.
 var AllArches = []string{"amd64", "arm64", "riscv64", "386", "arm", "ppc64le", "ppc64", "s390x", "loong64"}
 
 // Selection is the resolved set of OS/Arch build targets plus optional BIOS MBR boot support.
@@ -290,5 +290,5 @@ func containsString(list []string, want string) bool {
 	return false
 }
 
-// ValidateTarget checks whether target is supported by gape's APE format.
+// ValidateTarget checks whether target is supported by go-ape's APE format.
 func ValidateTarget(t ape.Target) error { return ape.ValidateTarget(t) }

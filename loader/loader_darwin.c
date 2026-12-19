@@ -6,7 +6,7 @@
 // Copyright (c) 2026 Jairus Tanaka <me@jairus.dev>
 
 /*
- * gape native fast-loader for macOS (arm64 & x86_64).
+ * go-ape native fast-loader for macOS (arm64 & x86_64).
  *
  * Matches Cosmopolitan's ape-m1 in-memory execution architecture, extended with
  * built-in RFC 8878 Zstd + cross-OS dictionary delta decompression:
@@ -25,9 +25,9 @@
  *     so the shell stub handles gzip decompression on cold start.
  *
  * Invocation modes:
- *   Shell mode:      gape-ldr --gape-run <self_path> <orig_argv0> <cache_dir> [args...]
- *   Assimilate mode: gape-ldr --gape-assimilate <self_path> <dst_path>
- *   Direct mode:     gape-ldr <self_path> [args...]
+ *   Shell mode:      go-ape-ldr --go-ape-run <self_path> <orig_argv0> <cache_dir> [args...]
+ *   Assimilate mode: go-ape-ldr --go-ape-assimilate <self_path> <dst_path>
+ *   Direct mode:     go-ape-ldr <self_path> [args...]
  */
 
 #include <dlfcn.h>
@@ -48,13 +48,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "gape_hdr.h"
+#include "goape_hdr.h"
 
-#ifdef GAPE_USE_LZMA
-#define GAPE_ACTIVE_COMP GAPE_COMP_LZMA
+#ifdef GOAPE_USE_LZMA
+#define GOAPE_ACTIVE_COMP GOAPE_COMP_LZMA
 #include "third_party/lzmadec.h"
 #else
-#define GAPE_ACTIVE_COMP GAPE_COMP_ZSTD
+#define GOAPE_ACTIVE_COMP GOAPE_COMP_ZSTD
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_NO_UNUSED_FUNCTIONS 1
 #define ZSTD_LEGACY_SUPPORT 0
@@ -104,8 +104,8 @@ static const uint8_t *g_tlv_init_data = NULL;
 static size_t         g_tlv_init_size = 0;
 static size_t         g_tlv_total_size = 0;
 
-static void *gape_tlv_get_addr_c(struct tlv_descriptor *desc) __asm__("_gape_tlv_get_addr_c") __attribute__((used, noinline));
-static void *gape_tlv_get_addr_c(struct tlv_descriptor *desc) {
+static void *goape_tlv_get_addr_c(struct tlv_descriptor *desc) __asm__("_goape_tlv_get_addr_c") __attribute__((used, noinline));
+static void *goape_tlv_get_addr_c(struct tlv_descriptor *desc) {
     void *base = pthread_getspecific((pthread_key_t)desc->key);
     if (!base) {
         size_t sz = g_tlv_total_size ? g_tlv_total_size : 16;
@@ -120,7 +120,7 @@ static void *gape_tlv_get_addr_c(struct tlv_descriptor *desc) {
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
-__attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
+__attribute__((naked)) static void *goape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
     __asm__ volatile(
         "stp x29, x30, [sp, #-16]!\n"
         "stp x1,  x2,  [sp, #-16]!\n"
@@ -144,7 +144,7 @@ __attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *des
         "stp q26, q27, [sp, #-32]!\n"
         "stp q28, q29, [sp, #-32]!\n"
         "stp q30, q31, [sp, #-32]!\n"
-        "bl  _gape_tlv_get_addr_c\n"
+        "bl  _goape_tlv_get_addr_c\n"
         "ldp q30, q31, [sp], #32\n"
         "ldp q28, q29, [sp], #32\n"
         "ldp q26, q27, [sp], #32\n"
@@ -171,7 +171,7 @@ __attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *des
     );
 }
 #elif defined(__x86_64__)
-__attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
+__attribute__((naked)) static void *goape_tlv_get_addr(struct tlv_descriptor *desc __attribute__((unused))) {
     __asm__ volatile(
         "push %rbp\n"
         "mov  %rsp, %rbp\n"
@@ -200,7 +200,7 @@ __attribute__((naked)) static void *gape_tlv_get_addr(struct tlv_descriptor *des
         "movdqu %xmm13, 208(%rsp)\n"
         "movdqu %xmm14, 224(%rsp)\n"
         "movdqu %xmm15, 240(%rsp)\n"
-        "call _gape_tlv_get_addr_c\n"
+        "call _goape_tlv_get_addr_c\n"
         "movdqu   0(%rsp), %xmm0\n"
         "movdqu  16(%rsp), %xmm1\n"
         "movdqu  32(%rsp), %xmm2\n"
@@ -743,8 +743,8 @@ static void jump_unixthread_x86_64(uintptr_t entry, int argc, char **vec, size_t
  * Returns MAP_FAILED on error.
  */
 #define MAX_ZSTD_THREADS 4
-#ifdef GAPE_USE_LZMA
-static struct gape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
+#ifdef GOAPE_USE_LZMA
+static struct goape_lzma_state g_lzma_state[MAX_ZSTD_THREADS] __attribute__((aligned(64)));
 #else
 static uint8_t g_dctx_buf[MAX_ZSTD_THREADS][196608] __attribute__((aligned(64)));
 #endif
@@ -761,8 +761,8 @@ struct zstd_frame_job {
     size_t         dict_len;
     int            bcj_arm64;
     int            exdiff;
-#ifdef GAPE_USE_LZMA
-    struct gape_lzma_state *lzma_st;
+#ifdef GOAPE_USE_LZMA
+    struct goape_lzma_state *lzma_st;
     uint8_t        lzma_prop;
 #else
     uint8_t       *dctx_buf;
@@ -774,8 +774,8 @@ struct zstd_frame_job {
 
 static void *zstd_frame_worker(void *arg) {
     struct zstd_frame_job *j = (struct zstd_frame_job *)arg;
-#ifdef GAPE_USE_LZMA
-    if (gape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
+#ifdef GOAPE_USE_LZMA
+    if (goape_lzma1_decode(j->lzma_st, j->dst, j->dst_len, j->src, j->src_len, j->lzma_prop) != 0) {
         j->ok = 0;
         return NULL;
     }
@@ -797,8 +797,8 @@ static void *zstd_frame_worker(void *arg) {
         return NULL;
     }
 #endif
-    if (!j->exdiff && j->bcj_arm64 != GAPE_BCJ_NONE) {
-        gape_bcj_decode_isa_at(j->dst, j->dst_len, j->dst_off, j->bcj_arm64);
+    if (!j->exdiff && j->bcj_arm64 != GOAPE_BCJ_NONE) {
+        goape_bcj_decode_isa_at(j->dst, j->dst_len, j->dst_off, j->bcj_arm64);
     }
     j->ok = 1;
     return NULL;
@@ -816,18 +816,18 @@ static int decompress_zstd_buf(
     size_t max_exdiff = (out_len < (256u << 20)) ? (out_len * 2 + (64u << 20)) : (512u << 20);
     if (max_exdiff > (512u << 20)) max_exdiff = (512u << 20);
 
-#ifdef GAPE_USE_LZMA
-    if (src_len < GAPE_GLZM_HDR_SIZE || gape_rd32_le(src) != GAPE_GLZM_MAGIC) return -1;
-    uint32_t nf = gape_rd32_le(src + 4);
+#ifdef GOAPE_USE_LZMA
+    if (src_len < GOAPE_GLZM_HDR_SIZE || goape_rd32_le(src) != GOAPE_GLZM_MAGIC) return -1;
+    uint32_t nf = goape_rd32_le(src + 4);
     if (nf == 0 || nf > MAX_ZSTD_THREADS) return -1;
-    size_t data_off = GAPE_GLZM_HDR_SIZE + (size_t)nf * GAPE_GLZM_ENT_SIZE;
+    size_t data_off = GOAPE_GLZM_HDR_SIZE + (size_t)nf * GOAPE_GLZM_ENT_SIZE;
     if (data_off > src_len) return -1;
     sp = data_off;
     for (uint32_t i = 0; i < nf; i++) {
-        const uint8_t *ent = src + GAPE_GLZM_HDR_SIZE + (size_t)i * GAPE_GLZM_ENT_SIZE;
-        size_t cl = gape_rd32_le(ent + 0);
-        size_t rl = gape_rd32_le(ent + 4);
-        uint8_t pr = (uint8_t)gape_rd32_le(ent + 8);
+        const uint8_t *ent = src + GOAPE_GLZM_HDR_SIZE + (size_t)i * GOAPE_GLZM_ENT_SIZE;
+        size_t cl = goape_rd32_le(ent + 0);
+        size_t rl = goape_rd32_le(ent + 4);
+        uint8_t pr = (uint8_t)goape_rd32_le(ent + 8);
         size_t cap = exdiff ? max_exdiff : out_len;
         if (cl < 5 || cl > src_len - sp || rl > cap - dp) return -1;
         jobs[i].src = src + sp;
@@ -907,7 +907,7 @@ static int decompress_zstd_buf(
         }
         int rc = -1;
         if (all_ok) {
-            rc = gape_exdiff_apply_stream(out, out_len, dict, dict_len,
+            rc = goape_exdiff_apply_stream(out, out_len, dict, dict_len,
                                           (const uint8_t *)exbuf, dp, bcj_kind);
         }
         munmap(exbuf, dp);
@@ -939,7 +939,7 @@ static int decompress_zstd_buf(
         return all_ok ? 0 : -1;
     }
 
-#ifdef GAPE_USE_LZMA
+#ifdef GOAPE_USE_LZMA
     return -1;
 #else
     ZSTD_DCtx *dctx = ZSTD_initStaticDCtx(g_dctx_buf[0], sizeof(g_dctx_buf[0]));
@@ -952,8 +952,8 @@ static int decompress_zstd_buf(
         rn = ZSTD_decompressDCtx(dctx, out, out_len, src, src_len);
     }
     if (ZSTD_isError(rn) || rn != out_len) return -1;
-    if (bcj_kind != GAPE_BCJ_NONE) {
-        gape_bcj_decode_chunked_isa(out, out_len, bcj_kind);
+    if (bcj_kind != GOAPE_BCJ_NONE) {
+        goape_bcj_decode_chunked_isa(out, out_len, bcj_kind);
     }
     return 0;
 #endif
@@ -961,7 +961,7 @@ static int decompress_zstd_buf(
 
 static uint8_t *decompress_zstd_rec(
     const uint8_t *fbytes, uint64_t file_size,
-    const struct gape_entry *e, const char *hdr, size_t hdr_len,
+    const struct goape_entry *e, const char *hdr, size_t hdr_len,
     int bcj_kind, int depth
 ) {
     if (depth > 6) return MAP_FAILED;
@@ -972,26 +972,26 @@ static uint8_t *decompress_zstd_rec(
     size_t dict_len = 0;
     uint8_t *dict_alloc = NULL;
     size_t dict_alloc_len = 0;
-    int dict_mode = e->dflags & GAPE_DICT_ZSTD;
-    int bcj = ((e->dflags & GAPE_FILTER_BCJ) != 0) ? bcj_kind : GAPE_BCJ_NONE;
-    int exdiff = (e->dflags & GAPE_FILTER_EXDIFF) != 0;
+    int dict_mode = e->dflags & GOAPE_DICT_ZSTD;
+    int bcj = ((e->dflags & GOAPE_FILTER_BCJ) != 0) ? bcj_kind : GOAPE_BCJ_NONE;
+    int exdiff = (e->dflags & GOAPE_FILTER_EXDIFF) != 0;
 
     if (e->dlen > 0) {
-        if (dict_mode == GAPE_DICT_RAW) {
+        if (dict_mode == GOAPE_DICT_RAW) {
             dict_ptr = fbytes + e->doff;
             dict_len = (size_t)e->dlen;
-        } else if (dict_mode == GAPE_DICT_ZSTD && e->draw > 0) {
-            struct gape_entry sub;
-            if (hdr && gape_find_entry_by_off(hdr, hdr_len, e->doff, &sub)) {
-                if (sub.comp != GAPE_ACTIVE_COMP || sub.len != e->dlen || sub.raw != e->draw) return MAP_FAILED;
-                uint8_t *dm = decompress_zstd_rec(fbytes, file_size, &sub, hdr, hdr_len, GAPE_BCJ_NONE, depth + 1);
+        } else if (dict_mode == GOAPE_DICT_ZSTD && e->draw > 0) {
+            struct goape_entry sub;
+            if (hdr && goape_find_entry_by_off(hdr, hdr_len, e->doff, &sub)) {
+                if (sub.comp != GOAPE_ACTIVE_COMP || sub.len != e->dlen || sub.raw != e->draw) return MAP_FAILED;
+                uint8_t *dm = decompress_zstd_rec(fbytes, file_size, &sub, hdr, hdr_len, GOAPE_BCJ_NONE, depth + 1);
                 if (dm == MAP_FAILED) return MAP_FAILED;
                 dict_alloc = dm;
                 dict_alloc_len = (size_t)sub.raw;
             } else {
                 void *dm = mmap(NULL, (size_t)e->draw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 if (dm == MAP_FAILED) return MAP_FAILED;
-                if (decompress_zstd_buf((uint8_t *)dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, NULL, 0, GAPE_BCJ_NONE, 0) != 0) {
+                if (decompress_zstd_buf((uint8_t *)dm, (size_t)e->draw, fbytes + e->doff, (size_t)e->dlen, NULL, 0, GOAPE_BCJ_NONE, 0) != 0) {
                     munmap(dm, (size_t)e->draw);
                     return MAP_FAILED;
                 }
@@ -1020,7 +1020,7 @@ static uint8_t *decompress_zstd_rec(
     return (uint8_t *)out;
 }
 
-static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct gape_entry *e, const char *hdr, size_t hdr_len, int bcj_kind) {
+static uint8_t *decompress_zstd_entry(int sfd, uint64_t file_size, const struct goape_entry *e, const char *hdr, size_t hdr_len, int bcj_kind) {
     void *file_map = mmap(NULL, (size_t)file_size, PROT_READ, MAP_PRIVATE, sfd, 0);
     if (file_map == MAP_FAILED) return MAP_FAILED;
     uint8_t *out = decompress_zstd_rec((const uint8_t *)file_map, file_size, e, hdr, hdr_len, bcj_kind, 0);
@@ -1363,7 +1363,7 @@ static int exec_macho_in_memory(
         size_t count = (size_t)(tlv_vars_size / sizeof(struct tlv_descriptor));
         struct tlv_descriptor *descs = (struct tlv_descriptor *)(base_addr + (uintptr_t)(tlv_vars_vm - min_vm));
         for (size_t i = 0; i < count; i++) {
-            descs[i].thunk = gape_tlv_get_addr;
+            descs[i].thunk = goape_tlv_get_addr;
             descs[i].key = (unsigned long)key;
         }
     }
@@ -1438,21 +1438,21 @@ fail_cmds:
     return -1;
 }
 
-static int parse_darwin_entry(const char *hdr, size_t n, struct gape_entry *e, int *bcj_kind) {
-    if (gape_parse_entry_key(hdr, n, TARGET_KEY, e) == 0) {
-        if (bcj_kind) *bcj_kind = GAPE_BCJ_HOST;
+static int parse_darwin_entry(const char *hdr, size_t n, struct goape_entry *e, int *bcj_kind) {
+    if (goape_parse_entry_key(hdr, n, TARGET_KEY, e) == 0) {
+        if (bcj_kind) *bcj_kind = GOAPE_BCJ_HOST;
         return 0;
     }
 #ifdef FALLBACK_KEY
-    if (gape_parse_entry_key(hdr, n, FALLBACK_KEY, e) == 0) {
-        if (bcj_kind) *bcj_kind = GAPE_BCJ_X86;
+    if (goape_parse_entry_key(hdr, n, FALLBACK_KEY, e) == 0) {
+        if (bcj_kind) *bcj_kind = GOAPE_BCJ_X86;
         return 0;
     }
 #endif
     return -1;
 }
 
-static int write_payload_to_path(int sfd, uint64_t file_size, const struct gape_entry *e, const uint8_t *decomp_mem, const char *dst_path) {
+static int write_payload_to_path(int sfd, uint64_t file_size, const struct goape_entry *e, const uint8_t *decomp_mem, const char *dst_path) {
     umask(0);
     int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (dfd < 0) return -1;
@@ -1460,7 +1460,7 @@ static int write_payload_to_path(int sfd, uint64_t file_size, const struct gape_
     int ok = 0;
     if (decomp_mem) {
         ok = (write_all(dfd, decomp_mem, (size_t)e->raw) == 0);
-    } else if (e->comp == GAPE_COMP_NONE && e->off + e->len <= file_size) {
+    } else if (e->comp == GOAPE_COMP_NONE && e->off + e->len <= file_size) {
         long pagesz = sysconf(_SC_PAGESIZE);
         if (pagesz <= 0) pagesz = 16384;
         uint64_t page_mask = (uint64_t)(pagesz - 1);
@@ -1484,28 +1484,28 @@ static int write_payload_to_path(int sfd, uint64_t file_size, const struct gape_
 int main(int argc, char **argv) {
     if (argc < 2) return 125;
 
-    /* Assimilate mode: gape-ldr --gape-assimilate <self_path> <dst_path> */
-    if (strcmp(argv[1], "--gape-assimilate") == 0) {
+    /* Assimilate mode: go-ape-ldr --go-ape-assimilate <self_path> <dst_path> */
+    if (strcmp(argv[1], "--go-ape-assimilate") == 0) {
         if (argc < 4) return 125;
         int sfd = open(argv[2], O_RDONLY);
         if (sfd < 0) return 125;
         struct stat st;
         char hdr[4096];
         ssize_t n = pread(sfd, hdr, sizeof(hdr), 0);
-        struct gape_entry e;
-        int bcj_kind = GAPE_BCJ_HOST;
+        struct goape_entry e;
+        int bcj_kind = GOAPE_BCJ_HOST;
         if (n <= 0 || fstat(sfd, &st) != 0 || parse_darwin_entry(hdr, (size_t)n, &e, &bcj_kind) != 0) {
             close(sfd);
             return 125;
         }
         uint8_t *decomp = NULL;
-        if (e.comp == GAPE_ACTIVE_COMP) {
+        if (e.comp == GOAPE_ACTIVE_COMP) {
             decomp = decompress_zstd_entry(sfd, (uint64_t)st.st_size, &e, hdr, (size_t)n, bcj_kind);
             if (decomp == MAP_FAILED) {
                 close(sfd);
                 return 125;
             }
-        } else if (e.comp != GAPE_COMP_NONE) {
+        } else if (e.comp != GOAPE_COMP_NONE) {
             close(sfd);
             return 125;
         }
@@ -1521,23 +1521,23 @@ int main(int argc, char **argv) {
     int arg_start;
 
     char default_cache[512];
-    if (strcmp(argv[1], "--gape-run") == 0) {
+    if (strcmp(argv[1], "--go-ape-run") == 0) {
         if (argc < 5) return 125;
         self_path = argv[2];
         orig_argv0 = argv[3];
         cache_dir = argv[4];
         arg_start = 5;
     } else {
-        /* Direct invocation: gape-ldr <self_path> [args...] */
+        /* Direct invocation: go-ape-ldr <self_path> [args...] */
         self_path = argv[1];
         orig_argv0 = argv[1];
-        cache_dir = getenv("GAPE_CACHE_DIR");
+        cache_dir = getenv("GOAPE_CACHE_DIR");
         if (!cache_dir || !cache_dir[0]) {
             const char *home = getenv("HOME");
-            if (home && home[0] && snprintf(default_cache, sizeof(default_cache), "%s/.cache/gape", home) < (int)sizeof(default_cache)) {
+            if (home && home[0] && snprintf(default_cache, sizeof(default_cache), "%s/.cache/go-ape", home) < (int)sizeof(default_cache)) {
                 cache_dir = default_cache;
             } else {
-                snprintf(default_cache, sizeof(default_cache), "/tmp/.gape-%u", (unsigned)getuid());
+                snprintf(default_cache, sizeof(default_cache), "/tmp/.go-ape-%u", (unsigned)getuid());
                 cache_dir = default_cache;
             }
         }
@@ -1554,8 +1554,8 @@ int main(int argc, char **argv) {
         return 125;
     }
 
-    struct gape_entry e;
-    int bcj_kind = GAPE_BCJ_HOST;
+    struct goape_entry e;
+    int bcj_kind = GOAPE_BCJ_HOST;
     if (parse_darwin_entry(hdr, (size_t)n, &e, &bcj_kind) != 0) {
         close(sfd);
         return 125;
@@ -1578,10 +1578,10 @@ int main(int argc, char **argv) {
     uint64_t file_size = has_stat ? (uint64_t)st.st_size : 0;
 
     uint8_t *decomp = NULL;
-    if (e.comp == GAPE_COMP_NONE && has_stat && e.off + e.len <= file_size) {
+    if (e.comp == GOAPE_COMP_NONE && has_stat && e.off + e.len <= file_size) {
         struct payload_src src = { sfd, e.off, NULL, e.len };
         exec_macho_in_memory(&src, sfd, NULL, 0, self_path, child_argc, child_argv);
-    } else if (e.comp == GAPE_ACTIVE_COMP && has_stat) {
+    } else if (e.comp == GOAPE_ACTIVE_COMP && has_stat) {
         decomp = decompress_zstd_entry(sfd, file_size, &e, hdr, (size_t)n, bcj_kind);
         if (decomp != MAP_FAILED) {
             struct payload_src src = { -1, 0, decomp, e.raw };
@@ -1607,12 +1607,12 @@ int main(int argc, char **argv) {
         return 126;
     }
 
-    if (e.comp == GAPE_COMP_GZIP || !has_stat) {
+    if (e.comp == GOAPE_COMP_GZIP || !has_stat) {
         if (decomp) munmap(decomp, (size_t)e.raw);
         close(sfd);
         return 125;
     }
-    if (e.comp == GAPE_ACTIVE_COMP && !decomp) {
+    if (e.comp == GOAPE_ACTIVE_COMP && !decomp) {
         close(sfd);
         return 125;
     }

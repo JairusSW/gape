@@ -14,5 +14,5 @@ func main() {
 		}()
 	}
 	wg.Wait()
-	fmt.Println("OK: gape/tls_many_threads")
+	fmt.Println("OK: goape/tls_many_threads")
 }

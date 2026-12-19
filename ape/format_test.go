@@ -185,20 +185,20 @@ func main() { fmt.Println("pe-ok") }
 		t.Fatalf("PE machine = %#x, want AMD64", pf.Machine)
 	}
 
-	// Verify --gape-info runs cleanly on Unix with zero stderr.
+	// Verify --go-ape-info runs cleanly on Unix with zero stderr.
 	if runtime.GOOS != "windows" {
-		infoCmd := exec.Command("/bin/sh", outPath, "--gape-info")
+		infoCmd := exec.Command("/bin/sh", outPath, "--go-ape-info")
 		var stdout, stderr bytes.Buffer
 		infoCmd.Stdout = &stdout
 		infoCmd.Stderr = &stderr
 		if err := infoCmd.Run(); err != nil {
-			t.Fatalf("--gape-info failed: %v\nstderr=%s", err, stderr.String())
+			t.Fatalf("--go-ape-info failed: %v\nstderr=%s", err, stderr.String())
 		}
 		if stderr.Len() != 0 {
-			t.Fatalf("unexpected stderr from --gape-info: %q", stderr.String())
+			t.Fatalf("unexpected stderr from --go-ape-info: %q", stderr.String())
 		}
 		if !strings.Contains(stdout.String(), "windows/amd64") || !strings.Contains(stdout.String(), "darwin/arm64") {
-			t.Fatalf("unexpected --gape-info output: %q", stdout.String())
+			t.Fatalf("unexpected --go-ape-info output: %q", stdout.String())
 		}
 	}
 }
@@ -285,19 +285,19 @@ func TestPackWithBIOSMBRAndAllSevenOSes(t *testing.T) {
 		t.Fatal("expected Verify to reject tampered Windows PE")
 	}
 	if runtime.GOOS != "windows" {
-		infoCmd := exec.Command("/bin/sh", outPath, "--gape-info")
+		infoCmd := exec.Command("/bin/sh", outPath, "--go-ape-info")
 		var stdout, stderr bytes.Buffer
 		infoCmd.Stdout = &stdout
 		infoCmd.Stderr = &stderr
 		if err := infoCmd.Run(); err != nil {
-			t.Fatalf("--gape-info failed: %v\nstderr=%s", err, stderr.String())
+			t.Fatalf("--go-ape-info failed: %v\nstderr=%s", err, stderr.String())
 		}
 		if stderr.Len() != 0 {
 			t.Fatalf("unexpected stderr with BIOS MBR: %q", stderr.String())
 		}
 		for _, want := range []string{"windows/amd64", "freebsd/amd64", "openbsd/arm64", "netbsd/amd64", "bios/x86"} {
 			if !strings.Contains(stdout.String(), want) {
-				t.Fatalf("--gape-info missing %q: %q", want, stdout.String())
+				t.Fatalf("--go-ape-info missing %q: %q", want, stdout.String())
 			}
 		}
 	}
@@ -343,8 +343,8 @@ func TestExtraAssetValidation(t *testing.T) {
 		"a/../b.txt",
 		"a/./b.txt",
 		`a\b.txt`,
-		".gape/manifest.json",
-		".gape",
+		".go-ape/manifest.json",
+		".go-ape",
 		"a//b.txt",
 	}
 	for _, p := range badPaths {
@@ -518,29 +518,29 @@ func main() { fmt.Println("auto-ok:" + strings.Join(os.Args[1:], ",")) }
 				t.Fatalf("PackToFile(%s): %v", comp, err)
 			}
 
-			env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+			env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 
-			// 1. --gape-info must NOT assimilate.
-			infoCmd := exec.Command("/bin/sh", appPath, "--gape-info")
+			// 1. --go-ape-info must NOT assimilate.
+			infoCmd := exec.Command("/bin/sh", appPath, "--go-ape-info")
 			infoCmd.Env = env
 			if out, err := infoCmd.CombinedOutput(); err != nil {
-				t.Fatalf("--gape-info: %v\n%s", err, out)
+				t.Fatalf("--go-ape-info: %v\n%s", err, out)
 			}
 			head, err := os.ReadFile(appPath)
 			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
-				t.Fatalf("expected APE prefix preserved after --gape-info")
+				t.Fatalf("expected APE prefix preserved after --go-ape-info")
 			}
 
-			// 2. GAPE_NO_ASSIMILATE=1 must run normally without assimilating.
+			// 2. GOAPE_NO_ASSIMILATE=1 must run normally without assimilating.
 			noAssimCmd := exec.Command("/bin/sh", appPath, "opt-out")
-			noAssimCmd.Env = append(env, "GAPE_NO_ASSIMILATE=1")
+			noAssimCmd.Env = append(env, "GOAPE_NO_ASSIMILATE=1")
 			out, err := noAssimCmd.CombinedOutput()
 			if err != nil || strings.TrimSpace(string(out)) != "auto-ok:opt-out" {
-				t.Fatalf("GAPE_NO_ASSIMILATE run = %q, %v", out, err)
+				t.Fatalf("GOAPE_NO_ASSIMILATE run = %q, %v", out, err)
 			}
 			head, err = os.ReadFile(appPath)
 			if err != nil || !bytes.HasPrefix(head, []byte("MZqHpF='")) {
-				t.Fatalf("expected APE prefix preserved with GAPE_NO_ASSIMILATE=1")
+				t.Fatalf("expected APE prefix preserved with GOAPE_NO_ASSIMILATE=1")
 			}
 
 			// 3. Read-only file (0555) must run normally without assimilating (skipped as root, where [ -w ] is always true).

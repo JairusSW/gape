@@ -21,7 +21,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/JairusSW/gape/ape"
+	"github.com/JairusSW/go-ape/ape"
 )
 
 // Options controls multi-target Go/TinyGo compilation and APE packing.
@@ -89,7 +89,7 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 			return nil, err
 		}
 		if seenTargets[t] {
-			return nil, fmt.Errorf("gape: duplicate target %s", t)
+			return nil, fmt.Errorf("go-ape: duplicate target %s", t)
 		}
 		seenTargets[t] = true
 	}
@@ -127,10 +127,10 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	}
 	toolPath, err := exec.LookPath(toolName)
 	if err != nil {
-		return nil, fmt.Errorf("gape: %s toolchain not found on PATH: %w", toolName, err)
+		return nil, fmt.Errorf("go-ape: %s toolchain not found on PATH: %w", toolName, err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "gape-build-*")
+	tmpDir, err := os.MkdirTemp("", "go-ape-build-*")
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +336,7 @@ func compileTarget(ctx context.Context, toolPath, binPath string, t ape.Target, 
 	err := cmd.Run()
 	if (opts.Verbose || !opts.TinyGo && enabledFlag(opts.GoFlags, "-n")) && out.Len() > 0 {
 		stderrMu.Lock()
-		_, _ = fmt.Fprintf(stderr, "[gape %s]\n%s\n", t, strings.TrimSpace(out.String()))
+		_, _ = fmt.Fprintf(stderr, "[go-ape %s]\n%s\n", t, strings.TrimSpace(out.String()))
 		stderrMu.Unlock()
 	}
 	if err != nil {

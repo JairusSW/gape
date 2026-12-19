@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2026 gape authors and contributors
+// Copyright (c) 2026 go-ape authors and contributors
 
 package corpora_test
 
@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JairusSW/gape/ape"
-	"github.com/JairusSW/gape/builder"
+	"github.com/JairusSW/go-ape/ape"
+	"github.com/JairusSW/go-ape/builder"
 )
 
 func discoverPrograms(t *testing.T, root string) []string {
@@ -108,13 +108,13 @@ func TestCorporaAPE(t *testing.T) {
 	}
 
 	workDir := t.TempDir()
-	cacheDir := filepath.Join(workDir, "gape-cache")
+	cacheDir := filepath.Join(workDir, "go-ape-cache")
 	if runtime.GOOS != "windows" {
 		if _, err := ape.InstallHostLoader(cacheDir); err != nil {
 			t.Logf("note: InstallHostLoader: %v", err)
 		}
 	}
-	runEnv := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+	runEnv := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 
 	start := time.Now()
 	sem := make(chan struct{}, jobs)

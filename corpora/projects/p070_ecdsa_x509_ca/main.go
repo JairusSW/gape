@@ -52,7 +52,7 @@ func main() {
 	// 1. Root CA
 	rootTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "Gape Root CA", Organization: []string{"Gape PKI"}},
+		Subject:               pkix.Name{CommonName: "Go-APE Root CA", Organization: []string{"Go-APE PKI"}},
 		NotBefore:             now,
 		NotAfter:              now.Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -66,7 +66,7 @@ func main() {
 	// 2. Intermediate CA signed by Root
 	interTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(2),
-		Subject:               pkix.Name{CommonName: "Gape Intermediate CA"},
+		Subject:               pkix.Name{CommonName: "Go-APE Intermediate CA"},
 		NotBefore:             now,
 		NotAfter:              now.Add(12 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
