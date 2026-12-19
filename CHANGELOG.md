@@ -1,20 +1,31 @@
 # Changelog
 
-Notable user-facing changes to `gape` are recorded here.
+Notable user-facing changes to `go-ape` are recorded here.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-18
 
 ### Added
 
-- Add the `gape-ape-v1` quad-polyglot Actually Portable Executable (APE) format and packer (`github.com/JairusSW/gape/ape`):
-  - Native Windows PE32+ execution at file offset `0` (`MZqHpF='` polyglot header with relocated `PE\0\0` sections) for zero-overhead Windows startup.
-  - Optional 16-bit x86 IBM PC BIOS MBR boot sector (`--bios` / `--os ...,bios`, `0x55AA` signature).
-  - Cross-OS same-arch Zstandard dictionary deduplication (`--compress zstd`, default), using the immutable Windows PE32+ raw sections as a zero-cost dictionary for `amd64` Unix payloads and a sibling base per other architecture, plus `--compress none` (zero-copy `mmap`) and `--compress gzip` modes.
-  - Standard PKZIP overlay with `.gape/manifest.json`, SHA-256 payload verification (`Verify`), and arbitrary user asset embedding (`--asset`).
-- Add tiny in-memory native fast-loaders (`loader/`) with zero payload disk writes and single-shot per-host bootstrap into `~/.cache/gape/.gape-ldr-1`:
-  - **macOS (`arm64` & `amd64`)**: Universal in-memory Mach-O loader supporting `LC_DYLD_INFO_ONLY`, `LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN`, `LC_UNIXTHREAD`, TinyGo `__thread_vars` TLV fixups, W^X `mprotect`, `SG_READ_ONLY`, and `sys_icache_invalidate`.
-  - **Linux & FreeBSD (`amd64` & `arm64`)**: Zero-libc freestanding static ELF64 loaders linked at `0x70000000` with zero-copy `mmap` for uncompressed static ELFs, built-in RFC 8878 Zstd + dictionary decompression, in-place `auxv` patching, `memfd_create`/`execveat` fallback for PIE/dynamic ELFs, and Linux `binfmt_misc` registration.
-  - **OpenBSD, NetBSD, `riscv64`, and `386`**: Portable 4 KiB-aligned POSIX shell fallback.
-- Add the root Go API (`github.com/JairusSW/gape`) with functional options (`Build`, `Pack`, `PackFile`, `Inspect`, `Verify`, `Extract`, `OpenZip`, `InstallLoader`, `InstallBinfmt`, `UninstallBinfmt`), the parallel Go/TinyGo multi-target compiler (`github.com/JairusSW/gape/builder`), and the zero-dependency `os.Chdir`-safe PKZIP self-filesystem (`github.com/JairusSW/gape/zipfs`).
-- Add the `gape` CLI (`cmd/gape`) with `build`, `pack`, `inspect`, `verify`, `extract`, `install-loader`, `install-binfmt`, `uninstall-binfmt`, and `version` subcommands, plus runtime control flags (`--assimilate`, `--gape-info`, `GAPE_PASSTHROUGH`, `GAPE_CACHE_DIR`).
-- Adopt Mozilla Public License 2.0 (`LICENSE`), SPDX source headers, and third-party attributions (`NOTICE`).
+- **Quad-polyglot Actually Portable Executable format (`go-ape-v1`, `github.com/JairusSW/go-ape/ape`)**:
+  - Single `.com` binaries running natively across Windows (`amd64`, `arm64`), macOS (`amd64`, `arm64`), Linux (`amd64`, `arm64`, `riscv64`, `386`, `arm`, `ppc64le`, `ppc64`, `s390x`, `loong64`), FreeBSD (`amd64`, `arm64`, `riscv64`, `386`, `arm`), OpenBSD (`amd64`, `arm64`, `riscv64`, `386`, `arm`), NetBSD (`amd64`, `arm64`, `386`, `arm`), and optional 16-bit x86 IBM PC BIOS MBR (`--bios` / `--os ...,bios`, `0x55AA`).
+  - Four selectable compression modes (`--compress`):
+    - `lzma` (default, smallest): Pure-Go optimal-DP 4-frame parallel LZMA1 + suffix-array `EXDiff` delta coding (capped at depth 1 for fast startup) + ARM64 & x86-64 E8/E9/RIP-relative BCJ filters. Shrinks 5-platform Go APEs smaller than a single standalone `darwin/arm64` executable for typical web/CLI apps.
+    - `zstd` (fastest compressed startup): Multi-frame Zstandard + `EXDiff` + BCJ with ~3× faster startup than LZMA.
+    - `gzip`: Universal POSIX fallback for platforms without a native loader and `--no-loader`.
+    - `none`: Uncompressed storage for zero-copy `mmap` execution.
+  - Self-extracting freestanding Windows PE64 in-memory loader (`~8.9 KiB` LZMA / `~37 KiB` Zstd) at offset `0` with zero payload disk writes, plus `--fast-windows` to embed the Windows PE uncompressed for 0.00 ms kernel startup.
+  - Standard PKZIP overlay with `.go-ape/manifest.json`, SHA-256 verification (`Verify`), and arbitrary embedded assets (`--asset`).
+- **Tiny in-memory native fast-loaders (`loader/`)** with zero payload disk writes and single-shot per-host caching (`~/.cache/go-ape/.go-ape-ldr-1l` / `.go-ape-ldr-1z`):
+  - **Windows (`amd64`)**: Zero-libc, zero-import PE64 in-memory loader with parallel decode, PE relocation, IAT resolution, and TLS callbacks.
+  - **macOS (`arm64` & `amd64`)**: Universal in-memory Mach-O loader supporting `LC_DYLD_INFO_ONLY`, `LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN`, `LC_UNIXTHREAD`, TinyGo `__thread_vars` TLV fixups, Rosetta 2 `darwin/amd64` BCJ dispatch, W^X `mprotect`, `mach_vm_remap`, and `sys_icache_invalidate`.
+  - **Linux & FreeBSD (`amd64` & `arm64`)**: Zero-libc freestanding static ELF64 loaders linked at `0x70000000` (with 64 KiB page alignment on Linux ARM64) supporting zero-copy `mmap`, parallel LZMA1/Zstd + EXDiff + BCJ decode, `auxv` patching, `memfd_create`/`execveat` fallback for PIE/dynamic ELFs, and Linux `binfmt_misc` integration.
+  - **OpenBSD, NetBSD, `riscv64`, `386`, `arm`, `ppc64le`, `ppc64`, `s390x`, `loong64`**: Portable 4 KiB-aligned POSIX shell fallback.
+- **Go library API (`github.com/JairusSW/go-ape`, `package goape`)**:
+  - High-level functional-options API (`Build`, `Pack`, `PackFile`, `Inspect`, `Verify`, `Extract`, `OpenZip`, `InstallLoader`, `InstallBinfmt`, `UninstallBinfmt`).
+  - Parallel Go/TinyGo multi-target compiler (`github.com/JairusSW/go-ape/builder`) with per-target hooks.
+  - Zero-dependency `os.Chdir`-safe PKZIP self-filesystem (`github.com/JairusSW/go-ape/zipfs`).
+- **CLI (`cmd/go-ape`)**:
+  - Subcommands: `build`, `pack`, `inspect`, `verify`, `extract`, `install-loader`, `install-binfmt`, `uninstall-binfmt`, `version`.
+  - Runtime controls: `--assimilate`, `--auto-assimilate`, `--go-ape-info`, `GOAPE_PASSTHROUGH`, `GOAPE_NO_ASSIMILATE`, `GOAPE_CACHE_DIR`.
+- **343-program cross-platform test corpus (`corpora/`)** verified on Linux, macOS, and Windows CI.
+- **MPL-2.0 licensing (`LICENSE`)**, SPDX headers, and third-party attributions (`NOTICE`).
